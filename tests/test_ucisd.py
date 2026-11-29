@@ -397,7 +397,7 @@ mycc2 = mycc2()
     ],
 )
 def test_calc_rhf_hamiltonian(mycc, params, walker_kind, e_ref, err_ref):
-    myafqmc = Afqmc(mycc)
+    myafqmc = Afqmc(mycc, estimator="cisd")
     myafqmc.params = params
     myafqmc.walker_kind = walker_kind
     myafqmc.mixed_precision = False
@@ -414,6 +414,7 @@ def params():
         n_blocks=20,
         seed=1234,
         n_walkers=5,
+        error_method="blocking",
     )
 
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from jax import tree_util
+from jax.typing import DTypeLike
 
 from ..ham.chol import HamChol
 from .chol_afqmc_ops import _build_exp_h1_half_from_h1, _get_h1_eff, _mf_shifts
@@ -20,6 +21,11 @@ class FpCholAfqmcCtx:
     h0_prop: jax.Array  # scalar
     chol_flat: jax.Array  # (n_fields, n*n)
     norb: int
+
+    @property
+    def chol_packed(self) -> bool:
+        """Free projection stores full factors for the shared Trotter kernel."""
+        return False
 
     def tree_flatten(self):
         return (
@@ -52,7 +58,7 @@ def _build_prop_ctx_fp(
     rdm1: jax.Array,
     dt: float,
     ene0: float = 0.0,
-    chol_flat_precision: jnp.dtype = jnp.float64,
+    chol_flat_precision: DTypeLike = jnp.float64,
 ) -> FpCholAfqmcCtx:
     dt_a = jnp.array(dt)
     sqrt_dt = jnp.sqrt(dt_a)

@@ -1,4 +1,4 @@
-from pyscf import cc, gto, scf
+from pyscf import gto, scf
 
 from trot.afqmc import Afqmc
 
@@ -21,8 +21,5 @@ dm1 = mf.make_rdm1(mo1, mf.mo_occ)
 mf = mf.run(dm1)
 mf.stability()
 
-mycc = cc.UCCSD(mf)
-mycc.kernel()
-
-af = Afqmc(mycc)
+af = Afqmc(mf)
 mean, err = af.kernel()

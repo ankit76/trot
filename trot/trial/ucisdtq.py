@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -195,7 +197,7 @@ def make_ucisdtq_trial_ops(sys: System) -> TrialOps:
     raise ValueError(f"unknown walker_kind: {sys.walker_kind}")
 
 
-def make_ucisdtq_trial_data(data: dict, sys: System) -> UcisdtqTrial:
+def make_ucisdtq_trial_data(data: Mapping[str, Any], sys: System) -> UcisdtqTrial:
     return UcisdtqTrial(
         mo_coeff_a=jnp.asarray(data["mo_coeff_a"]),
         mo_coeff_b=jnp.asarray(data["mo_coeff_b"]),

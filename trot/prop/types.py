@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, NamedTuple, Protocol
+from typing import Any, Callable, Literal, NamedTuple, Protocol
 
 import jax
 import numpy as np
@@ -30,6 +30,7 @@ class PropState(NamedTuple):
 @dataclass(frozen=True)
 class QmcParamsBase:
     dt: float = 0.005
+    # Walker micro-batches per data shard (global population on one device).
     n_chunks: int = 1
     n_exp_terms: int = 6
     n_prop_steps: int = 50
@@ -40,11 +41,20 @@ class QmcParamsBase:
 
 @dataclass(frozen=True)
 class QmcParams(QmcParamsBase):
+    # By default, the driver compiles the full block starting from
+    # ``n_chunks`` and increases it only if the compiler-reported peak memory
+    # does not fit conservatively in the device allocator limit.
+    # Set False to keep an explicitly chosen walker chunk count fixed.
+    auto_n_chunks: bool = True
     pop_control_damping: float = 0.1
     weight_floor: float = 1.0e-3
     weight_cap: float = 100.0
     shift_ema: float = 0.1
     n_eql_blocks: int = 20
+    error_method: Literal["gamma", "blocking"] = "gamma"
+    # Frozen CISD/UCISD and PT component pair samplers use local Cholesky
+    # strata on model or combined data/model meshes. False retains global sampling.
+    local_cholesky_sampling: bool = field(default=True, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,7 @@ class InitPropState(Protocol):
         trial_data: Any,
         meas_ops: MeasOps,
         params: Any,
+        meas_ctx: Any | None = None,
         initial_walkers: Any | None = None,
         initial_e_estimate: jax.Array | None = None,
         rdm1: jax.Array | None = None,

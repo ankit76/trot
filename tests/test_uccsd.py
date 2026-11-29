@@ -36,6 +36,7 @@ def test_uccsd_walkers():
 
     mycc = cc.UCCSD(mf)
     mycc.kernel()
+    assert mycc.t2 is not None
 
     job = trot.setup.setup(mf)
     job._prepare_runtime()

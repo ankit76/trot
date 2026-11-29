@@ -12,18 +12,18 @@ An end-to-end differentiable Auxiliary Field Quantum Monte Carlo (AFQMC) code ba
 
 ## Usage
 
-The code can be installed as a package using pip:
+Trot requires Python 3.11 or newer. Install it with pip.
 
 ```
   pip install .
 ```
 
-For use on GPUs with CUDA, install as:
+On Linux with an NVIDIA GPU and a CUDA 12-compatible driver, install the GPU extra.
 
 ```
-  pip install .[gpu]
+  pip install '.[gpu]'
 ```
 
 CPU calculations are only parallelized with multithreading (no MPI).
 
-This code is interfaced with pyscf for electronic integral evaluation. Examples can be found in the examples/ directory.
+Trot uses PySCF for electronic integral evaluation. See the [examples](examples/README.md) for usage instructions and example workflows.

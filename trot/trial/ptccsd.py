@@ -11,22 +11,19 @@ from ..core.system import System
 
 @tree_util.register_pytree_node_class
 @dataclass(frozen=True)
-class Pt2ccsdTrial:
-    """
-    Restricted pt2CCSD trial in an MO basis where the reference
-    determinant occupies the first nocc orbitals.
+class PtccsdTrial:
+    """Dense restricted PT-CCSD estimator with singles in the Thouless reference.
 
-    Arrays:
-      mo_t: (nocc, norb)                   mo_coeff |psi'> = e^t1 |psi_0> by Thouless Theorem in mo basis
-      t2: (nocc, nvir, nocc, nvir)         doubles amplitudess t2_{i a j b} in mo basis
+    ``mo_t`` holds the occupied reference orbitals in the full AFQMC space.
+    ``t2`` holds connected doubles in active occupied–virtual pair order.
     """
 
     mo_t: jax.Array  # (norb, nocc)
-    t2: jax.Array  # (norb, nvir, norb, nvir)
+    t2: jax.Array  # (nocc_active, nvir_active, nocc_active, nvir_active)
 
     @property
     def nocc(self) -> int:
-        return int(self.t2.shape[0])
+        return int(self.mo_t.shape[1])
 
     @property
     def nvir(self) -> int:
@@ -34,7 +31,7 @@ class Pt2ccsdTrial:
 
     @property
     def norb(self) -> int:
-        return int(self.nocc + self.nvir)
+        return int(self.mo_t.shape[0])
 
     def tree_flatten(self):
         children = (self.mo_t, self.t2)
@@ -50,12 +47,17 @@ class Pt2ccsdTrial:
         )
 
 
-def overlap_r(walker: jax.Array, trial_data: Pt2ccsdTrial) -> jax.Array:
+def overlap_r(walker: jax.Array, trial_data: PtccsdTrial) -> jax.Array:
     # <exp(T1)HF|walker>
     return jnp.linalg.det(trial_data.mo_t.T.conj() @ walker) ** 2
 
 
-def make_pt2ccsd_trial_data(data: dict, sys: System) -> Pt2ccsdTrial:
+def make_ptccsd_trial_data(data: dict, sys: System) -> PtccsdTrial:
     mo_t = jnp.asarray(data["mo_t"])[:, : sys.nup]
     t2 = jnp.asarray(data["t2"])
-    return Pt2ccsdTrial(mo_t=mo_t, t2=t2)
+    return PtccsdTrial(mo_t=mo_t, t2=t2)
+
+
+# Names used by drivers importing pt2ccsd.
+Pt2ccsdTrial = PtccsdTrial
+make_pt2ccsd_trial_data = make_ptccsd_trial_data

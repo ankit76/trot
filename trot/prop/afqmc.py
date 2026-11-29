@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 
 from .. import walkers as wk
-from ..core.ops import MeasOps, TrialOps, k_energy, k_force_bias
+from ..core.ops import MeasOps, TrialOps, k_energy, k_energy_init, k_force_bias
 from ..core.system import System
 from ..ham.chol import HamBasis, HamChol
 from ..sharding import shard_prop_state
@@ -24,13 +24,14 @@ def init_prop_state(
     trial_data: Any,
     meas_ops: MeasOps,
     params: QmcParamsBase,
+    meas_ctx: Any | None = None,
     initial_walkers: Any | None = None,
     initial_e_estimate: jax.Array | None = None,
     rdm1: jax.Array | None = None,
     mesh: Mesh | None = None,
 ) -> PropState:
     """
-    Initialize AFQMC propagation state.
+    Initialize AFQMC propagation state, reusing a supplied measurement context.
     """
     n_walkers = params.n_walkers
     seed = params.seed
@@ -50,16 +51,23 @@ def init_prop_state(
     if initial_e_estimate is not None:
         e_est = jnp.asarray(initial_e_estimate)
     else:
-        meas_ctx = meas_ops.build_meas_ctx(ham_data, trial_data)
-        e_kernel = meas_ops.require_kernel(k_energy)
+        if meas_ctx is None:
+            meas_ctx = meas_ops.build_meas_ctx(ham_data, trial_data)
+        energy_name = k_energy_init if meas_ops.has_kernel(k_energy_init) else k_energy
+        e_kernel = meas_ops.require_kernel(energy_name)
         walker_0 = wk.take_walkers(initial_walkers, jnp.array([0]))
-        e_samples = jnp.real(
-            wk.vmap_chunked(e_kernel, n_chunks=1, in_axes=(0, None, None, None))(
-                walker_0, ham_data, meas_ctx, trial_data
-            )
+        # Initial energy is a one-time setup calculation. Compile it together
+        # without profiling copies of large Hamiltonian/trial operands.
+        initial_energy = jax.jit(
+            wk.vmap_chunked(e_kernel, n_chunks=1, in_axes=(0, None, None, None)),
+            compiler_options={"xla_gpu_autotune_level": 0},
         )
+        e_samples = jnp.real(initial_energy(walker_0, ham_data, meas_ctx, trial_data))
         e_est = jnp.mean(e_samples)
 
+    # Surface asynchronous energy failures during initialization, before the
+    # runtime announces readiness or compiles propagation blocks.
+    e_est = jax.block_until_ready(e_est)
     pop_shift = e_est
 
     node_encounters = jnp.asarray(0)
@@ -144,7 +152,13 @@ def afqmc_step(
     )
 
 
-def make_prop_ops(ham_basis: HamBasis, walker_kind: str, mixed_precision=False) -> PropOps:
+def make_prop_ops(
+    ham_basis: HamBasis,
+    walker_kind: str,
+    mixed_precision: bool = False,
+    packed_cholesky: bool | None = None,
+) -> PropOps:
+    """Build propagation ops; None packs real FP32 VHS factors, assuming symmetry."""
     trotter_ops = make_trotter_ops(ham_basis, walker_kind, mixed_precision=mixed_precision)
 
     def step(
@@ -175,6 +189,7 @@ def make_prop_ops(ham_basis: HamBasis, walker_kind: str, mixed_precision=False) 
             rdm1,
             params.dt,
             chol_flat_precision=jnp.float32 if mixed_precision else jnp.float64,
+            packed_cholesky=packed_cholesky,
         )
 
     return PropOps(init_prop_state=init_prop_state, build_prop_ctx=build_prop_ctx, step=step)

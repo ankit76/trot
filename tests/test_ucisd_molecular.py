@@ -17,7 +17,7 @@ from trot.trial.ucisd import make_ucisd_trial_data, make_ucisd_trial_ops
 
 def _require_ccpy_driver():
     try:
-        from ccpy.drivers.driver import Driver
+        from ccpy.drivers.driver import Driver  # pyright: ignore[reportMissingImports]
     except Exception as exc:  # pragma: no cover - skip path depends on local ccpy build
         pytest.skip(f"ccpy is not available in this environment: {exc}")
     return Driver

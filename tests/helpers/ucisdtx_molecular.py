@@ -40,7 +40,7 @@ def _stability_rerun_uhf(mf):
 
 def build_ccpy_driver(mol, *, cc_method: str, spin_broken_uhf: bool = False):
     try:
-        from ccpy.drivers.driver import Driver
+        from ccpy.drivers.driver import Driver  # pyright: ignore[reportMissingImports]
     except Exception as exc:  # pragma: no cover - skip path depends on local ccpy build
         pytest.skip(f"ccpy is not available in this environment: {exc}")
 

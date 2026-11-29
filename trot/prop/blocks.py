@@ -11,7 +11,14 @@ from jax.experimental import io_callback
 
 from .. import walkers as wk
 from ..core.levels import LevelPack
-from ..core.ops import MeasOps, TrialOps, k_energy
+from ..core.ops import (
+    BlockComponentEstimate,
+    BlockEnergyEstimate,
+    EstimatorOps,
+    MeasOps,
+    TrialOps,
+    k_energy,
+)
 from ..core.system import System
 from ..walkers import SrFn
 from .types import PropOps, PropState, QmcParams, QmcParamsFp
@@ -54,6 +61,27 @@ class MixedBlockFn(Protocol):
         trial_meas_ops: MeasOps,
         trial_meas_ctx: Any,
         observable_names: tuple[str, ...] = (),
+        sr_fn: Callable = wk.stochastic_reconfiguration,
+    ) -> tuple[PropState, BlockObs]: ...
+
+
+class MixedEstimatorBlockFn(Protocol):
+    def __call__(
+        self,
+        state: PropState,
+        *,
+        sys: System,
+        params: QmcParams,
+        ham_data: Any,
+        guide_data: Any,
+        guide_ops: TrialOps,
+        guide_meas_ops: MeasOps,
+        guide_meas_ctx: Any,
+        guide_prop_ops: PropOps,
+        guide_prop_ctx: Any,
+        estimator_data: Any,
+        estimator_ops: EstimatorOps,
+        estimator_ctx: Any,
         sr_fn: Callable = wk.stochastic_reconfiguration,
     ) -> tuple[PropState, BlockObs]: ...
 
@@ -192,6 +220,23 @@ def make_block_state_logger(
     return logging_block_fn
 
 
+def _guide_observables(
+    names, walkers, weights, w_sum, n_chunks, ham_data, meas_ctx, trial_data, meas_ops
+):
+    obs_samples: dict[str, jax.Array] = {}
+    for name in names:
+        kernel = meas_ops.require_observable(name)
+        samples = wk.vmap_chunked(kernel, n_chunks=n_chunks, in_axes=(0, None, None, None))(
+            walkers, ham_data, meas_ctx, trial_data
+        )
+        w_shape = (weights.shape[0],) + (1,) * max(samples.ndim - 1, 0)
+        num = jnp.sum(weights.reshape(w_shape) * samples, axis=0)
+        zero = jnp.zeros_like(num)
+        obs_samples[name] = jnp.where(w_sum == 0, zero, num / jnp.where(w_sum == 0, 1.0, w_sum))
+
+    return obs_samples
+
+
 def block(
     state: PropState,
     *,
@@ -233,22 +278,56 @@ def block(
     )
     state = state._replace(walkers=walkers_new, overlaps=overlaps_new)
 
-    e_kernel = meas_ops.require_kernel(k_energy)
-    e_samples = wk.vmap_chunked(e_kernel, n_chunks=params.n_chunks, in_axes=(0, None, None, None))(
-        state.walkers, ham_data, meas_ctx, trial_data
-    )
-    e_samples = jnp.real(e_samples)
-
     thresh = jnp.sqrt(2.0 / jnp.asarray(params.dt))
     e_ref = state.e_estimate
-    is_nan = ~jnp.isfinite(e_samples)
-    e_samples = jnp.where(is_nan | (jnp.abs(e_samples - e_ref) > thresh), e_ref, e_samples)
+    energy_diagnostics: dict[str, jax.Array] = {}
+    if meas_ops.block_energy is None:
+        e_kernel = meas_ops.require_kernel(k_energy)
+        e_samples = wk.vmap_chunked(
+            e_kernel,
+            n_chunks=params.n_chunks,
+            in_axes=(0, None, None, None),
+        )(state.walkers, ham_data, meas_ctx, trial_data)
+        e_samples = jnp.real(e_samples)
 
-    weights = jnp.where(is_nan, 0.0, state.weights)
-    w_sum = jnp.sum(weights)
-    w_sum_safe = jnp.where(w_sum == 0, 1.0, w_sum)
-    e_block = jnp.sum(weights * e_samples) / w_sum_safe
-    e_block = jnp.where(w_sum == 0, e_ref, e_block)
+        is_nan = ~jnp.isfinite(e_samples)
+        e_samples = jnp.where(
+            is_nan | (jnp.abs(e_samples - e_ref) > thresh),
+            e_ref,
+            e_samples,
+        )
+
+        weights = jnp.where(is_nan, 0.0, state.weights)
+        w_sum = jnp.sum(weights)
+        w_sum_safe = jnp.where(w_sum == 0, 1.0, w_sum)
+        e_block = jnp.sum(weights * e_samples) / w_sum_safe
+        e_block = jnp.where(w_sum == 0, e_ref, e_block)
+
+        # Preserve the established random stream exactly for existing trials.
+        key_next, key_sr = jax.random.split(state.rng_key)
+    else:
+        key_next, key_energy, key_sr = jax.random.split(state.rng_key, 3)
+        weights = state.weights
+        w_sum = jnp.sum(weights)
+        energy_estimate = meas_ops.block_energy(
+            state.walkers,
+            weights,
+            state.overlaps,
+            key_energy,
+            params.n_chunks,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            e_ref,
+            thresh,
+        )
+        if isinstance(energy_estimate, BlockEnergyEstimate):
+            e_block = jnp.real(energy_estimate.energy)
+            energy_diagnostics = dict(energy_estimate.diagnostics)
+        else:
+            e_block = jnp.real(energy_estimate)
+        is_bad = (~jnp.isfinite(e_block)) | (jnp.abs(e_block - e_ref) > thresh)
+        e_block = jnp.where((w_sum == 0) | is_bad, e_ref, e_block)
 
     alpha = jnp.asarray(params.shift_ema, dtype=jnp.result_type(e_block))
     state = state._replace(
@@ -256,19 +335,19 @@ def block(
         e_estimate=(1.0 - alpha) * state.e_estimate + alpha * e_block,
     )
 
-    obs_samples: dict[str, jax.Array] = {}
-    for name in observable_names:
-        kernel = meas_ops.require_observable(name)
-        samples = wk.vmap_chunked(kernel, n_chunks=params.n_chunks, in_axes=(0, None, None, None))(
-            state.walkers, ham_data, meas_ctx, trial_data
-        )
-        w_shape = (weights.shape[0],) + (1,) * max(samples.ndim - 1, 0)
-        num = jnp.sum(weights.reshape(w_shape) * samples, axis=0)
-        zero = jnp.zeros_like(num)
-        obs_samples[name] = jnp.where(w_sum == 0, zero, num / w_sum_safe)
+    obs_samples = _guide_observables(
+        observable_names,
+        state.walkers,
+        weights,
+        w_sum,
+        params.n_chunks,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        meas_ops,
+    )
 
-    key, subkey = jax.random.split(state.rng_key)
-    zeta = jax.random.uniform(subkey)
+    zeta = jax.random.uniform(key_sr)
     w_sr, weights_sr = sr_fn(state.walkers, state.weights, zeta, sys.walker_kind)
     overlaps_sr = wk.vmap_chunked(meas_ops.overlap, n_chunks=params.n_chunks, in_axes=(0, None))(
         w_sr, trial_data
@@ -277,13 +356,12 @@ def block(
         walkers=w_sr,
         weights=weights_sr,
         overlaps=overlaps_sr,
-        rng_key=key,
+        rng_key=key_next,
     )
 
-    obs = BlockObs(
-        scalars={"energy": e_block, "weight": w_sum},
-        observables=obs_samples,
-    )
+    scalars = {"energy": e_block, "weight": w_sum}
+    scalars.update(energy_diagnostics)
+    obs = BlockObs(scalars=scalars, observables=obs_samples)
     return state, obs
 
 
@@ -410,6 +488,251 @@ def block_mixed(
         observables=obs_samples,
     )
     return state, obs
+
+
+def block_mixed_estimator(
+    state: PropState,
+    *,
+    sys: System,
+    params: QmcParams,
+    ham_data: Any,
+    guide_data: Any,
+    guide_ops: TrialOps,
+    guide_meas_ops: MeasOps,
+    guide_meas_ctx: Any,
+    guide_prop_ops: PropOps,
+    guide_prop_ctx: Any,
+    estimator_data: Any,
+    estimator_ops: EstimatorOps,
+    estimator_ctx: Any,
+    sr_fn: Callable = wk.stochastic_reconfiguration,
+    observable_names: tuple[str, ...] = (),
+) -> tuple[PropState, BlockObs]:
+    """Propagate with one guide and accumulate another estimator's statistics.
+
+    An estimator with ``use_for_population_control=True`` also supplies the
+    real block energy used to update ``state.e_estimate``. Its already computed
+    block components are reused; the guide energy kernel is not evaluated.
+    """
+
+    step = lambda st: guide_prop_ops.step(
+        st,
+        params=params,
+        ham_data=ham_data,
+        trial_data=guide_data,
+        trial_ops=guide_ops,
+        meas_ops=guide_meas_ops,
+        prop_ctx=guide_prop_ctx,
+        meas_ctx=guide_meas_ctx,
+    )
+
+    def scan_step(carry: PropState, _x: Any):
+        return step(carry), None
+
+    state, _ = lax.scan(scan_step, state, xs=None, length=params.n_prop_steps)
+    walkers_new = wk.orthonormalize(state.walkers, sys.walker_kind)
+    guide_overlaps = wk.vmap_chunked(
+        guide_meas_ops.overlap,
+        n_chunks=params.n_chunks,
+        in_axes=(0, None),
+    )(walkers_new, guide_data)
+    state = state._replace(walkers=walkers_new, overlaps=guide_overlaps)
+
+    threshold = jnp.sqrt(2.0 / jnp.asarray(params.dt))
+    energy_reference = state.e_estimate
+    guide_diagnostics: dict[str, jax.Array] = {}
+    use_estimator_energy = estimator_ops.use_for_population_control
+    if use_estimator_energy:
+        # The estimator components below supply the population-control energy.
+        # Do not evaluate a separate guide local energy: for sampled PT
+        # estimators that would reintroduce the deterministic all-Cholesky
+        # contraction that population-level sampling is intended to avoid.
+        guide_weights = state.weights
+        guide_weight = jnp.sum(guide_weights)
+        if estimator_ops.block_components is None:
+            key_next, key_sr = jax.random.split(state.rng_key)
+            key_estimator = None
+        else:
+            key_next, key_estimator, key_sr = jax.random.split(state.rng_key, 3)
+    elif guide_meas_ops.block_energy is None:
+        guide_energy_kernel = guide_meas_ops.require_kernel(k_energy)
+        guide_energy_samples = wk.vmap_chunked(
+            guide_energy_kernel,
+            n_chunks=params.n_chunks,
+            in_axes=(0, None, None, None),
+        )(state.walkers, ham_data, guide_meas_ctx, guide_data)
+        guide_energy_samples = jnp.real(guide_energy_samples)
+        invalid_guide = ~jnp.isfinite(guide_energy_samples)
+        guide_energy_samples = jnp.where(
+            invalid_guide | (jnp.abs(guide_energy_samples - energy_reference) > threshold),
+            energy_reference,
+            guide_energy_samples,
+        )
+        guide_weights = jnp.where(invalid_guide, 0.0, state.weights)
+        guide_weight = jnp.sum(guide_weights)
+        guide_weight_safe = jnp.where(guide_weight == 0.0, 1.0, guide_weight)
+        guide_energy = jnp.sum(guide_weights * guide_energy_samples) / guide_weight_safe
+        guide_energy = jnp.where(guide_weight == 0.0, energy_reference, guide_energy)
+        if estimator_ops.block_components is None:
+            key_next, key_sr = jax.random.split(state.rng_key)
+            key_estimator = None
+        else:
+            key_next, key_estimator, key_sr = jax.random.split(state.rng_key, 3)
+    else:
+        if estimator_ops.block_components is None:
+            key_next, key_energy, key_sr = jax.random.split(state.rng_key, 3)
+            key_estimator = None
+        else:
+            key_next, key_energy, key_estimator, key_sr = jax.random.split(state.rng_key, 4)
+        guide_weights = state.weights
+        guide_weight = jnp.sum(guide_weights)
+        estimate = guide_meas_ops.block_energy(
+            state.walkers,
+            guide_weights,
+            state.overlaps,
+            key_energy,
+            params.n_chunks,
+            ham_data,
+            guide_meas_ctx,
+            guide_data,
+            energy_reference,
+            threshold,
+        )
+        if isinstance(estimate, BlockEnergyEstimate):
+            guide_energy = jnp.real(estimate.energy)
+            guide_diagnostics = {
+                f"guide_{name}": value for name, value in estimate.diagnostics.items()
+            }
+        else:
+            guide_energy = jnp.real(estimate)
+        invalid_energy = (~jnp.isfinite(guide_energy)) | (
+            jnp.abs(guide_energy - energy_reference) > threshold
+        )
+        guide_energy = jnp.where(
+            (guide_weight == 0.0) | invalid_energy,
+            energy_reference,
+            guide_energy,
+        )
+
+    reference_overlaps = wk.vmap_chunked(
+        estimator_ops.reference_overlap,
+        n_chunks=params.n_chunks,
+        in_axes=(0, None),
+    )(state.walkers, estimator_data)
+    overlap_ratio = reference_overlaps / guide_overlaps
+    finite_ratio = jnp.isfinite(overlap_ratio)
+    candidate_weights = jnp.where(finite_ratio, guide_weights * overlap_ratio, 0.0)
+    estimator_diagnostics: dict[str, jax.Array] = {}
+    if estimator_ops.block_components is None:
+        component_samples = wk.vmap_chunked(
+            estimator_ops.components,
+            n_chunks=params.n_chunks,
+            in_axes=(0, None, None, None),
+        )(state.walkers, ham_data, estimator_ctx, estimator_data)
+        if component_samples.ndim != 2 or component_samples.shape[1] != len(
+            estimator_ops.component_names
+        ):
+            raise ValueError(
+                "Estimator component kernel must return one vector per walker with "
+                f"length {len(estimator_ops.component_names)}; got {component_samples.shape}."
+            )
+        finite_components = jnp.all(jnp.isfinite(component_samples), axis=1)
+        valid_estimator = finite_components & finite_ratio
+        estimator_weights = jnp.where(valid_estimator, candidate_weights, 0.0)
+        safe_components = jnp.where(valid_estimator[:, None], component_samples, 0.0)
+        estimator_weight = jnp.sum(estimator_weights)
+        estimator_numerator = jnp.sum(
+            estimator_weights[:, None] * safe_components,
+            axis=0,
+        )
+    else:
+        assert key_estimator is not None
+        estimate = estimator_ops.block_components(
+            state.walkers,
+            candidate_weights,
+            key_estimator,
+            params.n_chunks,
+            ham_data,
+            estimator_ctx,
+            estimator_data,
+        )
+        if not isinstance(estimate, BlockComponentEstimate):
+            raise TypeError("Estimator block_components must return a BlockComponentEstimate.")
+        if estimate.numerator.shape != (len(estimator_ops.component_names),):
+            raise ValueError(
+                "Estimator block-component numerator must have shape "
+                f"{(len(estimator_ops.component_names),)}, got {estimate.numerator.shape}."
+            )
+        estimator_weight = estimate.weight
+        estimator_numerator = estimate.numerator
+        estimator_diagnostics = {
+            f"estimator_{name}": value for name, value in estimate.diagnostics.items()
+        }
+
+    estimator_weight_safe = jnp.where(estimator_weight == 0.0, 1.0, estimator_weight)
+    estimator_components = estimator_numerator / estimator_weight_safe
+    estimator_components = jnp.where(
+        estimator_weight == 0.0,
+        jnp.zeros_like(estimator_components),
+        estimator_components,
+    )
+
+    if use_estimator_energy:
+        guide_energy = jnp.real(estimator_ops.combine_energy(ham_data.h0, estimator_components))
+        invalid_energy = (~jnp.isfinite(guide_energy)) | (
+            jnp.abs(guide_energy - energy_reference) > threshold
+        )
+        guide_energy = jnp.where(
+            (guide_weight == 0.0) | (estimator_weight == 0.0) | invalid_energy,
+            energy_reference,
+            guide_energy,
+        )
+
+    alpha = jnp.asarray(params.shift_ema, dtype=jnp.result_type(guide_energy))
+    state = state._replace(
+        weights=guide_weights,
+        e_estimate=(1.0 - alpha) * state.e_estimate + alpha * guide_energy,
+    )
+
+    guide_observables = _guide_observables(
+        observable_names,
+        state.walkers,
+        guide_weights,
+        guide_weight,
+        params.n_chunks,
+        ham_data,
+        guide_meas_ctx,
+        guide_data,
+        guide_meas_ops,
+    )
+    zeta = jax.random.uniform(key_sr)
+    walkers_sr, weights_sr = sr_fn(
+        state.walkers,
+        state.weights,
+        zeta,
+        sys.walker_kind,
+    )
+    overlaps_sr = wk.vmap_chunked(
+        guide_meas_ops.overlap,
+        n_chunks=params.n_chunks,
+        in_axes=(0, None),
+    )(walkers_sr, guide_data)
+    state = state._replace(
+        walkers=walkers_sr,
+        weights=weights_sr,
+        overlaps=overlaps_sr,
+        rng_key=key_next,
+    )
+
+    scalars = {
+        "guide_energy": guide_energy,
+        "guide_weight": guide_weight,
+        "estimator_weight": estimator_weight,
+        "estimator_components": estimator_components,
+    }
+    scalars.update(guide_diagnostics)
+    scalars.update(estimator_diagnostics)
+    return state, BlockObs(scalars=scalars, observables=guide_observables)
 
 
 def block_fp(

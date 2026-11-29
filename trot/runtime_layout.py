@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, ClassVar, Protocol
+from typing import Any, Callable, ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +19,7 @@ from .prop.chol_afqmc_ops import CholAfqmcCtx
 from .prop.types import PropOps, PropState, QmcParams, QmcParamsBase
 from .sharding import has_model_axis, replicate, shard_model_axis
 from .staging import HamInput, StagedInputs
-from .trial.cisd import CisdTrial
+from .trial.cisd import CisdKTrial, CisdTrial
 from .trial.rhf import RhfTrial
 
 print = partial(print, flush=True)
@@ -43,6 +43,56 @@ class PreparedRuntime:
     state: PropState
     meas_ctx: object
     prop_ctx: object
+
+
+@dataclass
+class QmcRuntime:
+    """Owned runtime inputs that a driver can replace after sampler tuning.
+
+    Pass this object instead of separate Hamiltonian/context arguments when
+    the driver should redistribute Choleskies. Keep this owner, rather than
+    separate references to its old arrays: redistribution explicitly deletes
+    obsolete device arrays as their replacements become ready. On failure,
+    usable inputs in the original ordering are restored through this owner;
+    old array objects may already have been consumed.
+    ``on_update`` lets a Job keep its cached inputs consistent with the owner.
+    """
+
+    ham_data: Any
+    prop_ctx: Any = None
+    meas_ctx: Any = None
+    estimator_ctx: Any = None
+    on_update: Callable[[QmcRuntime], None] | None = field(default=None, repr=False)
+
+    def update(self, ham_data, prop_ctx, contexts):
+        self.ham_data = ham_data
+        self.prop_ctx = prop_ctx
+        self.meas_ctx = contexts[0]
+        self.estimator_ctx = contexts[1] if len(contexts) == 2 else None
+        if self.on_update is not None:
+            self.on_update(self)
+
+    def inputs(self, *, ham_data, prop_ctx, contexts, retune=False, local_sampling=True):
+        if ham_data is not None or prop_ctx is not None or any(c is not None for c in contexts):
+            raise ValueError("Pass runtime or separate Hamiltonian/context inputs, not both.")
+        if self.ham_data is None:
+            raise RuntimeError("Runtime inputs are unavailable; rebuild the runtime before reuse.")
+        owned_contexts: tuple[Any, ...] = (self.meas_ctx,)
+        if len(contexts) == 2:
+            owned_contexts += (self.estimator_ctx,)
+        if retune or not local_sampling:
+            # A repeated run may tune again on the current physical ordering.
+            # Clear both samplers' frozen metadata before either tuning stage.
+            owned_contexts = tuple(
+                (
+                    replace(c, model_sampling=None)
+                    if getattr(c, "model_sampling", None) is not None
+                    else c
+                )
+                for c in owned_contexts
+            )
+            self.update(self.ham_data, self.prop_ctx, owned_contexts)
+        return self.ham_data, self.prop_ctx, owned_contexts
 
 
 class RuntimeJob(Protocol):
@@ -112,7 +162,9 @@ def _make_ham_data(ham: HamInput | HamChol, mesh: Mesh | None, *, compact_chol: 
     return HamChol(
         jnp.asarray(ham.h0),
         jnp.asarray(ham.h1),
-        jnp.asarray(chol),
+        # Transfer directly: staging a NumPy array through jnp.asarray can
+        # compile an identity with a second full-size device allocation.
+        jax.device_put(chol),
         basis=ham.basis,
         nchol=runtime_n_chol,
     )
@@ -129,8 +181,9 @@ def _build_restricted_prop_ctx_from_host(
     dt: float,
     mixed_precision: bool,
     mesh: Mesh | None,
+    packed_cholesky: bool | None = None,
 ) -> CholAfqmcCtx:
-    from .prop.chol_afqmc_ops import CholAfqmcCtx
+    from .prop.chol_afqmc_ops import CholAfqmcCtx, _resolve_packed_cholesky
 
     ham = staged.ham
     chol = np.asarray(ham.chol)
@@ -163,8 +216,20 @@ def _build_restricted_prop_ctx_from_host(
     exp_h1_half_np = np.asarray(
         jax.device_get(jax.scipy.linalg.expm(-0.5 * jnp.asarray(dt) * jnp.asarray(h1_eff)))
     )
-    chol_flat = chol.reshape(n_chol, -1)
-    chol_flat_dtype = np.float32 if mixed_precision else chol_flat.dtype
+    chol_flat_dtype = np.float32 if mixed_precision else chol.dtype
+    packed_cholesky = _resolve_packed_cholesky(
+        chol,
+        dtype=chol_flat_dtype,
+        packed_cholesky=packed_cholesky,
+    )
+    if packed_cholesky:
+        rows, cols = np.triu_indices(norb)
+        chol_flat = np.empty((n_chol, len(rows)), dtype=chol_flat_dtype)
+        for start in range(0, n_chol, _HOST_CHOL_BLOCK_SIZE):
+            stop = min(start + _HOST_CHOL_BLOCK_SIZE, n_chol)
+            chol_flat[start:stop] = chol[start:stop, rows, cols]
+    else:
+        chol_flat = chol.reshape(n_chol, norb * norb)
 
     if mesh is not None and mesh.size > 1 and has_model_axis(mesh):
         dt_a = replicate(np.asarray(dt), mesh)
@@ -194,6 +259,7 @@ def _build_restricted_prop_ctx_from_host(
         h0_prop=h0_prop_a,
         chol_flat=chol_flat_a,
         norb=norb,
+        chol_packed=packed_cholesky,
     )
 
 
@@ -247,7 +313,7 @@ def _build_rhf_meas_ctx_from_host(
 
 def _build_cisd_meas_ctx_from_host(
     staged: StagedInputs,
-    trial_data: CisdTrial,
+    trial_data: CisdTrial | CisdKTrial,
     *,
     cfg: CisdMeasCfg,
     mesh: Mesh | None,
@@ -324,6 +390,7 @@ def _init_state_from_prebuilt_ctx(
         trial_data=trial_data,
         meas_ops=job.meas_ops,
         params=job.params,
+        meas_ctx=meas_ctx,
         mesh=job.mesh,
         initial_walkers=initial_walkers,
         initial_e_estimate=jnp.mean(e_samples),
@@ -361,6 +428,8 @@ def _compact_ham_data_for_runtime(ham_data: Any, meas_ctx: Any) -> Any:
 
 @dataclass(frozen=True)
 class DefaultRuntimeLayout:
+    keep_full_chol: bool = False
+
     def make_initial_ham_data(self, ham: HamInput | HamChol, mesh: Mesh | None) -> HamChol:
         return _make_ham_data(ham, mesh, compact_chol=False)
 
@@ -381,6 +450,7 @@ class DefaultRuntimeLayout:
                 job.trial_ops.get_rdm1(job.trial_data),
                 job.params,
             )
+            jax.block_until_ready(prop_ctx)
             _setup_end(t_prop, "propagation context ready")
         if meas_ctx is None:
             t_meas = _setup_begin("building measurement context")
@@ -396,11 +466,12 @@ class DefaultRuntimeLayout:
                 trial_data=job.trial_data,
                 meas_ops=job.meas_ops,
                 params=job.params,
+                meas_ctx=meas_ctx,
                 mesh=job.mesh,
             )
             _setup_end(t_state, "propagation state ready")
 
-        if job.params_cls is QmcParams:
+        if job.params_cls is QmcParams and not self.keep_full_chol:
             ham_data_runtime = _compact_ham_data_for_runtime(ham_data_runtime, meas_ctx)
 
         return PreparedRuntime(
@@ -415,6 +486,7 @@ class DefaultRuntimeLayout:
 class RhfHostRuntimeLayout:
     mixed_precision: bool = True
     rhf_meas_cfg: RhfMeasCfg = RhfMeasCfg()
+    packed_cholesky: bool | None = None
 
     def make_initial_ham_data(self, ham: HamInput | HamChol, mesh: Mesh | None) -> HamChol:
         return _make_ham_data(ham, mesh, compact_chol=True)
@@ -442,6 +514,7 @@ class RhfHostRuntimeLayout:
                 dt=job.params.dt,
                 mixed_precision=self.mixed_precision,
                 mesh=job.mesh,
+                packed_cholesky=self.packed_cholesky,
             )
             _setup_end(t_prop, "propagation context ready")
         if meas_ctx is None:
@@ -476,6 +549,7 @@ class RhfHostRuntimeLayout:
 @dataclass(frozen=True)
 class CisdHostRuntimeLayout:
     mixed_precision: bool = True
+    packed_cholesky: bool | None = None
 
     def make_initial_ham_data(self, ham: HamInput | HamChol, mesh: Mesh | None) -> HamChol:
         return _make_ham_data(ham, mesh, compact_chol=False)
@@ -490,7 +564,7 @@ class CisdHostRuntimeLayout:
     ) -> PreparedRuntime:
         ham_data_runtime = job.ham_data
         trial_data = job.trial_data
-        assert isinstance(trial_data, CisdTrial)
+        assert isinstance(trial_data, (CisdTrial, CisdKTrial))
         trial_rdm1 = job.trial_ops.get_rdm1(trial_data)
 
         if prop_ctx is None:
@@ -501,6 +575,7 @@ class CisdHostRuntimeLayout:
                 dt=job.params.dt,
                 mixed_precision=self.mixed_precision,
                 mesh=job.mesh,
+                packed_cholesky=self.packed_cholesky,
             )
             _setup_end(t_prop, "propagation context ready")
         if meas_ctx is None:
@@ -539,17 +614,20 @@ def make_runtime_layout(
     *,
     staged: StagedInputs,
     allow_host_rhf: bool,
+    keep_full_chol: bool = False,
     trial_data_override: Any,
     trial_ops_override: Any,
     meas_ops_override: Any,
     prop_ops_override: Any,
     mixed_precision: bool,
+    packed_cholesky: bool | None = None,
 ) -> RuntimeLayout:
     rhf_meas_cfg = None
     if isinstance(meas_ops_override, MeasOps):
         rhf_meas_cfg = get_rhf_meas_cfg(meas_ops_override)
     use_host_rhf = (
         allow_host_rhf
+        and not keep_full_chol
         and staged.trial.kind.lower() == "rhf"
         and staged.ham.basis == "restricted"
         and trial_data_override is None
@@ -561,6 +639,7 @@ def make_runtime_layout(
         return RhfHostRuntimeLayout(
             mixed_precision=mixed_precision,
             rhf_meas_cfg=rhf_meas_cfg or RhfMeasCfg(),
+            packed_cholesky=packed_cholesky,
         )
 
     cisd_meas_cfg = None
@@ -576,5 +655,7 @@ def make_runtime_layout(
         and prop_ops_override is None
     )
     if use_host_cisd:
-        return CisdHostRuntimeLayout(mixed_precision=mixed_precision)
-    return DefaultRuntimeLayout()
+        return CisdHostRuntimeLayout(
+            mixed_precision=mixed_precision, packed_cholesky=packed_cholesky
+        )
+    return DefaultRuntimeLayout(keep_full_chol=keep_full_chol)

@@ -13,15 +13,23 @@ from jax.sharding import Mesh
 print = partial(print, flush=True)
 
 from . import driver
-from .driver import QmcResult
+from .cisd_workflow import (
+    CcModeConfig,
+    CisdPairSamplingConfig,
+    CisdWorkflowConfig,
+    _CcOptions,
+)
+from .driver import MixedEstimatorQmcResult, QmcResult
 from .core.ops import MeasOps, TrialOps
 from .core.system import System, WalkerKind
 from .ham.chol import HamChol
 from .prop.afqmc import make_prop_ops
-from .prop.blocks import block as default_block
+from .prop.blocks import block as default_block, block_mixed_estimator
 from .prop.types import PropOps, PropState, QmcParams, QmcParamsBase
-from .runtime_layout import RuntimeLayout, make_runtime_layout
-from .staging import StagedInputs, _resolve_stage_frozen_arg, load, stage
+from .runtime_layout import QmcRuntime, RuntimeLayout, make_runtime_layout
+from .trial.builders import Estimator, Guide, _guide_bundle, _mode_options, make_estimator
+from .trial.builders import make_guide as make_guide
+from .staging import StagedInputs, _prepare_stage_modes, _resolve_stage_frozen_arg, load, stage
 
 
 def _setup_begin(message: str) -> float:
@@ -104,143 +112,14 @@ def _make_prop(
     sys: System | None = None,
     *,
     mixed_precision: bool,
+    packed_cholesky: bool | None = None,
 ) -> Any:
     return make_prop_ops(
         ham_data.basis,
         walker_kind,
         mixed_precision=mixed_precision,
+        packed_cholesky=packed_cholesky,
     )
-
-
-def _resolve_staged(
-    obj_or_staged: Union[Any, StagedInputs, str, Path],
-    *,
-    norb_frozen_core: int | None,
-    chol_cut: float,
-    cache: Union[str, Path] | None,
-    overwrite: bool,
-    verbose: bool,
-) -> StagedInputs:
-    staged: StagedInputs
-    if isinstance(obj_or_staged, StagedInputs):
-        staged = obj_or_staged
-        return staged
-
-    p = (
-        Path(obj_or_staged).expanduser().resolve()
-        if isinstance(obj_or_staged, (str, Path))
-        else None
-    )
-    if p is not None and p.exists():
-        staged = load(p)
-        return staged
-
-    staged = stage(
-        obj_or_staged,
-        norb_frozen_core=norb_frozen_core,
-        chol_cut=chol_cut,
-        cache=cache,
-        overwrite=overwrite,
-        verbose=verbose,
-    )
-    return staged
-
-
-def _make_trial_bundle(
-    sys: System, staged: StagedInputs, mixed_precision: bool
-) -> tuple[Any, Any, Any]:
-    """
-    Return (trial_data, trial_ops, meas_ops)
-    """
-    tr = staged.trial
-    data = tr.data
-
-    kind = tr.kind.lower()
-    t_bundle = _setup_begin(f"building trial bundle ({kind})")
-
-    if kind == "rhf":
-        from .meas.rhf import make_rhf_meas_ops
-        from .trial.rhf import make_rhf_trial_data, make_rhf_trial_ops
-
-        trial_data = make_rhf_trial_data(data, sys)
-        trial_ops = make_rhf_trial_ops(sys=sys)
-        meas_ops = make_rhf_meas_ops(sys=sys)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind in {"rohf", "uhf"}:
-        from .meas.uhf import make_uhf_meas_ops
-        from .trial.uhf import make_uhf_trial_data, make_uhf_trial_ops
-
-        trial_data = make_uhf_trial_data(data, sys)
-        trial_ops = make_uhf_trial_ops(sys=sys)
-        meas_ops = make_uhf_meas_ops(sys=sys)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "ghf":
-        from .meas.ghf import make_ghf_meas_ops_chol
-        from .trial.ghf import make_ghf_trial_data, make_ghf_trial_ops
-
-        trial_data = make_ghf_trial_data(data, sys=sys)
-        trial_ops = make_ghf_trial_ops(sys=sys)
-        meas_ops = make_ghf_meas_ops_chol(sys=sys)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "cisd":
-        from .meas.cisd import make_cisd_meas_ops
-        from .trial.cisd import make_cisd_trial_data, make_cisd_trial_ops
-
-        trial_data = make_cisd_trial_data(data, sys)
-        trial_ops = make_cisd_trial_ops(sys=sys)
-        meas_ops = make_cisd_meas_ops(sys=sys, mixed_precision=mixed_precision)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "ucisd":
-        from .meas.ucisd import make_ucisd_meas_ops
-        from .trial.ucisd import make_ucisd_trial_data, make_ucisd_trial_ops
-
-        trial_data = make_ucisd_trial_data(data, sys)
-        trial_ops = make_ucisd_trial_ops(sys=sys)
-        meas_ops = make_ucisd_meas_ops(sys=sys, mixed_precision=mixed_precision)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "ucisdt":
-        from .meas.ucisdt import make_ucisdt_meas_ops
-        from .trial.ucisdt import make_ucisdt_trial_data, make_ucisdt_trial_ops
-
-        trial_data = make_ucisdt_trial_data(data, sys)
-        trial_ops = make_ucisdt_trial_ops(sys=sys)
-        meas_ops = make_ucisdt_meas_ops(
-            sys=sys, memory_mode="high", mixed_precision=mixed_precision
-        )
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "ucisdtq":
-        from .meas.ucisdtq import make_ucisdtq_meas_ops
-        from .trial.ucisdtq import make_ucisdtq_trial_data, make_ucisdtq_trial_ops
-
-        trial_data = make_ucisdtq_trial_data(data, sys)
-        trial_ops = make_ucisdtq_trial_ops(sys=sys)
-        meas_ops = make_ucisdtq_meas_ops(sys=sys, trial_ops=trial_ops)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    if kind == "gcisd":
-        from .meas.gcisd import make_gcisd_meas_ops
-        from .trial.gcisd import make_gcisd_trial_data, make_gcisd_trial_ops
-
-        trial_data = make_gcisd_trial_data(data, sys)
-        trial_ops = make_gcisd_trial_ops(sys=sys)
-        meas_ops = make_gcisd_meas_ops(sys=sys)
-        _setup_end(t_bundle, "trial bundle ready", details=f"kind={kind}")
-        return trial_data, trial_ops, meas_ops
-
-    raise ValueError(f"Unsupported TrialInput.kind: {tr.kind!r}")
 
 
 def _resolve_default_walker_kind(ham: Any, walker_kind: WalkerKind | None) -> WalkerKind:
@@ -266,12 +145,18 @@ class Job:
     block_fn: Callable[..., Any]
     runtime_layout: RuntimeLayout
     mesh: Mesh | None = None
+    estimator: Estimator | None = None
+    guide_kind: str = "custom"
     _runtime_prop_ctx: object | None = field(default=None, init=False, repr=False)
     _runtime_meas_ctx: object | None = field(default=None, init=False, repr=False)
     _runtime_state: PropState | None = field(default=None, init=False, repr=False)
 
     params_cls: ClassVar[type[QmcParamsBase]] = QmcParams
     driver_fn: ClassVar[Callable[..., Any]] = staticmethod(driver.run_qmc)
+
+    @property
+    def guide(self) -> Guide:
+        return Guide(self.trial_data, self.trial_ops, self.meas_ops, self.guide_kind, self.sys)
 
     def _prepare_runtime(
         self,
@@ -303,21 +188,77 @@ class Job:
         self._runtime_state = prepared.state
         return prepared.state, prepared.meas_ctx, prepared.prop_ctx
 
-    def kernel(self, **driver_kwargs: Any) -> QmcResult:
+    def prepare_runtime(
+        self,
+        *,
+        state: PropState | None = None,
+        meas_ctx: object | None = None,
+        prop_ctx: object | None = None,
+    ) -> tuple[PropState, QmcRuntime]:
+        """Prepare owned inputs for this Job or a low-level mixed/PT driver.
+
+        Pass the returned runtime to the driver; its update hook adopts any
+        new Cholesky ordering in this Job's caches as well.
+        """
+        state, meas_ctx, prop_ctx = self._prepare_runtime(
+            state=state,
+            meas_ctx=meas_ctx,
+            prop_ctx=prop_ctx,
+        )
+        return state, QmcRuntime(
+            self.ham_data,
+            prop_ctx,
+            meas_ctx,
+            on_update=self._adopt_runtime,
+        )
+
+    def kernel(self, **driver_kwargs: Any) -> QmcResult | MixedEstimatorQmcResult:
         """
         Run AFQMC energy driver.
         Extra kwargs are forwarded to driver.run_qmc_energy (e.g. state=..., meas_ctx=...).
         """
         assert isinstance(self.params, self.params_cls)
+        driver_kwargs.setdefault("mesh", self.mesh)
+        if self.params_cls is QmcParams:
+            assert isinstance(self.params, QmcParams)
+            state, runtime = self.prepare_runtime(
+                state=driver_kwargs.pop("state", None),
+                meas_ctx=driver_kwargs.pop("meas_ctx", None),
+                prop_ctx=driver_kwargs.pop("prop_ctx", None),
+            )
+            if self.estimator is not None:
+                return driver.run_mixed_estimator_qmc(
+                    sys=self.sys,
+                    params=self.params,
+                    state=state,
+                    runtime=runtime,
+                    guide_data=self.trial_data,
+                    guide_ops=self.trial_ops,
+                    guide_meas_ops=self.meas_ops,
+                    guide_prop_ops=self.prop_ops,
+                    estimator_data=self.estimator.data,
+                    estimator_ops=self.estimator.ops,
+                    mixed_block_fn=self.block_fn,
+                    **driver_kwargs,
+                )
+            driver_kwargs["state"] = state
+            return self.driver_fn(
+                sys=self.sys,
+                params=self.params,
+                runtime=runtime,
+                trial_ops=self.trial_ops,
+                trial_data=self.trial_data,
+                meas_ops=self.meas_ops,
+                prop_ops=self.prop_ops,
+                block_fn=self.block_fn,
+                **driver_kwargs,
+            )
         state, meas_ctx, prop_ctx = self._prepare_runtime(
             state=driver_kwargs.get("state"),
             meas_ctx=driver_kwargs.get("meas_ctx"),
             prop_ctx=driver_kwargs.get("prop_ctx"),
         )
-        driver_kwargs["state"] = state
-        driver_kwargs["meas_ctx"] = meas_ctx
-        driver_kwargs["prop_ctx"] = prop_ctx
-        driver_kwargs.setdefault("mesh", self.mesh)
+        driver_kwargs.update(state=state, meas_ctx=meas_ctx, prop_ctx=prop_ctx)
         out = self.driver_fn(
             sys=self.sys,
             params=self.params,
@@ -330,6 +271,11 @@ class Job:
             **driver_kwargs,
         )
         return out
+
+    def _adopt_runtime(self, runtime: QmcRuntime) -> None:
+        self.ham_data = runtime.ham_data
+        self._runtime_prop_ctx = runtime.prop_ctx
+        self._runtime_meas_ctx = runtime.meas_ctx
 
 
 def _assemble_job(
@@ -352,6 +298,14 @@ def _assemble_job(
     block_fn: Callable[..., Any] | None = None,
     params_kwargs: dict[str, Any] | None = None,
     prop_kwargs: dict[str, Any] | None = None,
+    cisd_workflow: CisdWorkflowConfig | None = None,
+    guide: str | Guide | None = None,
+    estimator: str | Estimator | None = None,
+    measure_guide_energy: bool | None = None,
+    guide_modes: CcModeConfig | None = None,
+    estimator_modes: CcModeConfig | None = None,
+    compression: float | None = None,
+    pair_sampling: bool | None = None,
     params_builder: Callable[..., QmcParamsBase],
     prop_builder: Callable[..., Any],
     default_block_fn: Callable[..., Any],
@@ -368,35 +322,128 @@ def _assemble_job(
         _resolve_stage_frozen_arg(norb_frozen_core, norb_frozen, None),
     )
 
-    staged = _resolve_staged(
-        obj_or_staged,
-        norb_frozen_core=resolved_norb_frozen_core,
-        chol_cut=chol_cut,
-        cache=cache,
-        overwrite=overwrite,
-        verbose=verbose,
+    manual_guide = any(value is not None for value in (trial_data, trial_ops, meas_ops))
+    if manual_guide and (guide is not None or cisd_workflow is not None or guide_modes is not None):
+        raise ValueError(
+            "A guide or cisd_workflow cannot be combined with trial_data, trial_ops, or meas_ops overrides."
+        )
+    default_projection = not manual_guide and job_cls is Job and block_fn is None
+    selections = _mode_options(
+        "custom" if manual_guide or job_cls is not Job else guide,
+        estimator if default_projection or estimator is not None else "guide",
+        guide_modes,
+        estimator_modes,
+        cisd_workflow,
+        compression,
+        pair_sampling,
     )
+    if isinstance(obj_or_staged, StagedInputs):
+        staged = _prepare_stage_modes(obj_or_staged, **selections, verbose=verbose, persist=False)
+    elif isinstance(obj_or_staged, (str, Path)):
+        staged = load(obj_or_staged, **selections)
+    else:
+        staged = stage(
+            obj_or_staged,
+            norb_frozen_core=resolved_norb_frozen_core,
+            chol_cut=chol_cut,
+            cache=cache,
+            overwrite=overwrite,
+            verbose=verbose,
+            **selections,
+        )
     ham = staged.ham
-
+    options = _CcOptions.resolve(staged.meta.get("cc_options"), **selections)
+    roles = options.selections(selections["guide"], selections["estimator"])
+    guide_modes, estimator_modes = roles["guide_modes"], roles["estimator_modes"]
     resolved_walker_kind = walker_kind_resolver(ham, walker_kind)
     sys = System(norb=int(ham.norb), nelec=ham.nelec, walker_kind=resolved_walker_kind)
 
     qmc_params = params_builder(params=params, **(params_kwargs or {}))
 
-    if trial_data is None or trial_ops is None or meas_ops is None:
-        td, to, mo = _make_trial_bundle(sys, staged, mixed_precision)
-        trial_data = td if trial_data is None else trial_data
-        trial_ops = to if trial_ops is None else trial_ops
-        meas_ops = mo if meas_ops is None else meas_ops
+    # Resolve the projected bra against the CC source before selecting a different guide.
+    source = staged
+    resolved_estimator = estimator
+    if resolved_estimator is None:
+        cc_default = (
+            selections["estimator"] == "ptccsd"
+            and staged.trial.kind in ("cisd", "ucisd")
+            and staged.trial.source_kind == "cc"
+            and staged.meta.get("ccpy_order", 2) == 2
+            and sys.walker_kind != "generalized"
+        )
+        resolved_estimator = "ptccsd" if cc_default else "guide"
+
+    same_cisd = (
+        resolved_estimator == "cisd"
+        and guide in (None, "cisd", "ucisd", "gcisd")
+        and staged.trial.kind in ("cisd", "ucisd", "gcisd")
+        and not manual_guide
+        and estimator_modes == guide_modes
+    )
+    projected = None
+    if isinstance(resolved_estimator, Estimator):
+        projected = resolved_estimator
+    elif resolved_estimator != "guide" and not same_cisd:
+        projected = make_estimator(
+            source,
+            resolved_estimator,
+            modes=estimator_modes,
+            compression=0.0,
+            pair_sampling=options.sample,
+            walker_kind=sys.walker_kind,
+            mixed_precision=mixed_precision,
+        )
+    if projected is not None and measure_guide_energy is not None:
+        ops = replace(projected.ops, use_for_population_control=not measure_guide_energy)
+        projected = replace(projected, ops=ops)
+
+    workflow = cisd_workflow
+    if guide_modes is not None:
+        workflow = workflow or CisdWorkflowConfig(modes=guide_modes)
+        if projected is not None and projected.ops.use_for_population_control:
+            workflow = replace(workflow, pair_sampling=None)
+        elif options.compression is not None or options.pair_sampling is not None:
+            sampling = None
+            if options.sample:
+                sampling = workflow.pair_sampling or CisdPairSamplingConfig()
+            workflow = replace(workflow, pair_sampling=sampling)
+
+    if isinstance(guide, Guide):
+        guide_bundle = guide
+    elif not all(value is not None for value in (trial_data, trial_ops, meas_ops)):
+        guide_bundle, staged = _guide_bundle(
+            staged,
+            sys,
+            guide,
+            mixed_precision,
+            workflow,
+            overrides=(trial_data, trial_ops, meas_ops) if manual_guide else None,
+        )
+    else:
+        guide_bundle = Guide(trial_data, trial_ops, meas_ops)
+    trial_data = guide_bundle.data if trial_data is None else trial_data
+    trial_ops = guide_bundle.trial_ops if trial_ops is None else trial_ops
+    meas_ops = guide_bundle.meas_ops if meas_ops is None else meas_ops
+
+    for role in (guide_bundle, projected):
+        if role is not None and role.system is not None and role.system != sys:
+            raise ValueError(f"Prepared {role.kind} uses {role.system}, but this job uses {sys}.")
+
+    if isinstance(guide, Guide) or workflow is not None:
+        trial_data_override = trial_data
+        trial_ops_override = trial_ops
+        meas_ops_override = meas_ops
 
     runtime_layout = make_runtime_layout(
         staged=staged,
         allow_host_rhf=job_cls is Job,
+        keep_full_chol=projected is not None,
         trial_data_override=trial_data_override,
         trial_ops_override=trial_ops_override,
         meas_ops_override=meas_ops_override,
         prop_ops_override=prop_ops_override,
         mixed_precision=mixed_precision,
+        packed_cholesky=(prop_kwargs or {}).get("packed_cholesky"),
     )
     t_ham_runtime = _setup_begin("preparing runtime Hamiltonian")
     ham_data = runtime_layout.make_initial_ham_data(ham, mesh)
@@ -412,10 +459,10 @@ def _assemble_job(
         )
 
     if block_fn is None:
-        block_fn = default_block_fn
+        block_fn = block_mixed_estimator if projected is not None else default_block_fn
 
     return job_cls(
-        staged=staged,
+        staged=staged if workflow is not None else source,
         sys=sys,
         params=qmc_params,
         ham_data=ham_data,
@@ -426,6 +473,8 @@ def _assemble_job(
         block_fn=block_fn,
         runtime_layout=runtime_layout,
         mesh=mesh,
+        estimator=projected,
+        guide_kind=guide_bundle.kind,
     )
 
 
@@ -443,6 +492,14 @@ def setup(
     walker_kind: WalkerKind | None = None,
     mesh: Mesh | None = None,
     mixed_precision: bool = True,
+    cisd_workflow: CisdWorkflowConfig | None = None,
+    guide: str | Guide | None = None,
+    estimator: str | Estimator | None = None,
+    measure_guide_energy: bool | None = None,
+    guide_modes: CcModeConfig | None = None,
+    estimator_modes: CcModeConfig | None = None,
+    compression: float | None = None,
+    pair_sampling: bool | None = None,
     # params options
     params: QmcParams | None = None,
     # overrides for customized runs
@@ -465,10 +522,27 @@ def setup(
         job = setup(mf)
         job.kernel()
 
+    CCSD/UCCSD defaults to a CISD guide and a PT-CCSD projected energy.
+    Use guide="hf" or estimator="cisd" to change either role, or supply
+    objects from make_guide() and make_estimator(). estimator="guide" uses
+    the selected guide's local energy. Set measure_guide_energy=True to measure
+    both energies and control the shift with the guide.
+
+    For the compressed, pair-sampled CC workflow use setup(mycc, compression=0.01).
+    Set pair_sampling=False to measure deterministically with the same modes.
+
+    Real FP32 VHS Choleskies are packed by default, assuming symmetric factors.
+    Set prop_kwargs={"packed_cholesky": False} to retain full VHS storage.
+
     Advanced usage:
         staged = stage(cc, cache="afqmc.h5")
         job = setup(staged, walker_kind="restricted", mixed_precision=False, params=myparams)
         job.kernel()
+
+    Retained-mode CISD/UCISD usage:
+        workflow = CisdWorkflowConfig.pair_sampled(discarded_norm_target=0.1)
+        job = setup("afqmc.h5", walker_kind="restricted", cisd_workflow=workflow)
+        job.kernel(target_error=2.0e-4)
     """
     return _assemble_job(
         obj_or_staged,
@@ -481,6 +555,14 @@ def setup(
         walker_kind=walker_kind,
         mesh=mesh,
         mixed_precision=mixed_precision,
+        cisd_workflow=cisd_workflow,
+        guide=guide,
+        estimator=estimator,
+        measure_guide_energy=measure_guide_energy,
+        guide_modes=guide_modes,
+        estimator_modes=estimator_modes,
+        compression=compression,
+        pair_sampling=pair_sampling,
         params=params,
         trial_data=trial_data,
         trial_ops=trial_ops,

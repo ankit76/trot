@@ -1,65 +1,51 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from numbers import Integral
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax import lax, tree_util, vmap
+from jax import tree_util
+from jax.sharding import Mesh
+from jax.typing import DTypeLike
 
 from ..core.ops import MeasOps, k_energy, k_force_bias
 from ..core.system import System
 from ..ham.chol import HamChol
-from ..trial.ucisd import UcisdTrial, overlap_g, overlap_r, overlap_u
-
-
-def _half_green_from_overlap_matrix(w: jax.Array, ovlp_mat: jax.Array) -> jax.Array:
-    """
-    green_half = (w @ inv(ovlp_mat)).T
-    """
-    return jnp.linalg.solve(ovlp_mat.T, w.T)
-
-
-def _build_bra_generalized(trial_data: UcisdTrial) -> jax.Array:
-    n_oa, n_ob = trial_data.nocc
-    c_a = trial_data.mo_coeff_a
-    c_b = trial_data.mo_coeff_b
-
-    Atrial, Btrial = (
-        c_a[:, :n_oa],
-        c_b[:, :n_ob],
-    )
-
-    bra = jnp.block(
-        [
-            [Atrial, 0 * Btrial],
-            [
-                0 * Atrial,
-                (c_b.T @ c_b)[:, :n_ob],
-            ],
-        ]
-    )
-
-    return bra
-
-
-def _get_generalized_walker_in_alpha_basis(walker: jax.Array, trial_data: UcisdTrial) -> jax.Array:
-    norb = trial_data.norb
-    c_b = trial_data.mo_coeff_b
-
-    w = jnp.vstack(
-        [walker[:norb], c_b.T @ walker[norb:, :]]
-    )  # put walker_dn in the basis of alpha reference
-
-    return w
+from ..sharding import cholesky_model_mesh
+from ..trial.ucisd import UcisdKTrial, UcisdTrial, overlap_g, overlap_r, overlap_u
+from ..trial.ucisd import k_overlap_r as ucisd_k_overlap_r
+from .chol_contract import contract_cholesky
+from .chol_setup import transform_cholesky
+from ._ucisd_spin import (
+    _energy_gl_batched_realimag,
+    _greenp_from_active,
+    _spin_sum_chol_contract as _spin_sum_chol_contract,
+    energy_kernel_gw_rh,
+    energy_kernel_uw_rh,
+    force_bias_kernel_gw_rh,
+    force_bias_kernel_uw_rh,
+)
 
 
 @dataclass(frozen=True)
 class UcisdMeasCfg:
     memory_mode: str = "low"  # or Literal["low","high"]
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
+    chol_batch_size: int = 64  # force bias; also doubles in low-memory mode
+    chol_mesh: Mesh | None = None
+
+    def __post_init__(self) -> None:
+        if self.memory_mode not in {"low", "high"}:
+            raise ValueError("memory_mode must be 'low' or 'high'.")
+        if not isinstance(self.chol_batch_size, Integral) or self.chol_batch_size < 1:
+            raise ValueError("chol_batch_size must be a positive integer.")
 
 
 @tree_util.register_pytree_node_class
@@ -127,339 +113,14 @@ class UcisdMeasCtx:
         )
 
 
-def force_bias_kernel_rw_rh(
-    walker: jax.Array,
-    ham_data: HamChol,
-    meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
-) -> jax.Array:
-    """Calculates force bias < psi_T | chol_gamma | walker > / < psi_T | walker >"""
-    n_elec_0 = trial_data.nocc[0]
-    n_elec_1 = trial_data.nocc[1]
-    return force_bias_kernel_uw_rh(
-        (walker[:, :n_elec_0], walker[:, :n_elec_1]), ham_data, meas_ctx, trial_data
-    )
-
-
-def force_bias_kernel_uw_rh(
-    walker: tuple[jax.Array, jax.Array],
-    ham_data: HamChol,
-    meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
-) -> jax.Array:
-    """Calculates force bias < psi_T | chol_gamma | walker > / < psi_T | walker >"""
-    wa, wb = walker
-    n_oa, n_ob = trial_data.nocc
-    n_va, n_vb = trial_data.nvir
-    c1a = trial_data.c1a
-    c1b = trial_data.c1b
-    c2aa = trial_data.c2aa
-    c2ab = trial_data.c2ab
-    c2bb = trial_data.c2bb
-    c_b = trial_data.mo_coeff_b
-
-    cfg = meas_ctx.cfg
-
-    wb = c_b.T @ wb[:, :n_ob]
-    woa = wa[:n_oa, :]  # (n_oa, n_oa)
-    wob = wb[:n_ob, :]  # (n_ob, n_ob)
-
-    green_a = _half_green_from_overlap_matrix(wa, woa)  # (n_oa, norb)
-    green_b = _half_green_from_overlap_matrix(wb, wob)  # (n_ob, norb)
-
-    green_occ_a = green_a[:, n_oa:].copy()
-    green_occ_b = green_b[:, n_ob:].copy()
-    greenp_a = jnp.vstack((green_occ_a, -jnp.eye(n_va)))
-    greenp_b = jnp.vstack((green_occ_b, -jnp.eye(n_vb)))
-
-    chol_a = ham_data.chol
-    chol_b = meas_ctx.chol_b
-    rot_chol_a = meas_ctx.rot_chol_a
-    rot_chol_b = meas_ctx.rot_chol_b
-    lg_a = jnp.einsum("gpj,pj->g", rot_chol_a, green_a, optimize="optimal")
-    lg_b = jnp.einsum("gpj,pj->g", rot_chol_b, green_b, optimize="optimal")
-    lg = lg_a + lg_b
-
-    # ref
-    fb_0 = lg_a + lg_b
-
-    # single excitations
-    ci1g_a = jnp.einsum("pt,pt->", c1a, green_occ_a, optimize="optimal")
-    ci1g_b = jnp.einsum("pt,pt->", c1b, green_occ_b, optimize="optimal")
-    ci1g = ci1g_a + ci1g_b
-    fb_1_1 = ci1g * lg
-    ci1gp_a = jnp.einsum("pt,it->pi", c1a, greenp_a, optimize="optimal")
-    ci1gp_b = jnp.einsum("pt,it->pi", c1b, greenp_b, optimize="optimal")
-    gci1gp_a = jnp.einsum("pj,pi->ij", green_a, ci1gp_a, optimize="optimal")
-    gci1gp_b = jnp.einsum("pj,pi->ij", green_b, ci1gp_b, optimize="optimal")
-    fb_1_2 = -jnp.einsum(
-        "gij,ij->g",
-        chol_a.astype(cfg.mixed_real_dtype),
-        gci1gp_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    ) - jnp.einsum(
-        "gij,ij->g",
-        chol_b.astype(cfg.mixed_real_dtype),
-        gci1gp_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    fb_1 = fb_1_1 + fb_1_2
-
-    # double excitations
-    ci2g_a = jnp.einsum(
-        "ptqu,pt->qu",
-        c2aa.astype(cfg.mixed_real_dtype),
-        green_occ_a.astype(cfg.mixed_complex_dtype),
-    )
-    ci2g_b = jnp.einsum(
-        "ptqu,pt->qu",
-        c2bb.astype(cfg.mixed_real_dtype),
-        green_occ_b.astype(cfg.mixed_complex_dtype),
-    )
-    ci2g_ab_a = jnp.einsum(
-        "ptqu,qu->pt",
-        c2ab.astype(cfg.mixed_real_dtype),
-        green_occ_b.astype(cfg.mixed_complex_dtype),
-    )
-    ci2g_ab_b = jnp.einsum(
-        "ptqu,pt->qu",
-        c2ab.astype(cfg.mixed_real_dtype),
-        green_occ_a.astype(cfg.mixed_complex_dtype),
-    )
-    gci2g_a = 0.5 * jnp.einsum("qu,qu->", ci2g_a, green_occ_a, optimize="optimal")
-    gci2g_b = 0.5 * jnp.einsum("qu,qu->", ci2g_b, green_occ_b, optimize="optimal")
-    gci2g_ab = jnp.einsum("pt,pt->", ci2g_ab_a, green_occ_a, optimize="optimal")
-    gci2g = gci2g_a + gci2g_b + gci2g_ab
-    fb_2_1 = lg * gci2g
-    ci2_green_a = (greenp_a @ (ci2g_a + ci2g_ab_a).T) @ green_a
-    ci2_green_b = (greenp_b @ (ci2g_b + ci2g_ab_b).T) @ green_b
-    fb_2_2_a = -jnp.einsum(
-        "gij,ij->g",
-        chol_a.astype(cfg.mixed_real_dtype),
-        ci2_green_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    fb_2_2_b = -jnp.einsum(
-        "gij,ij->g",
-        chol_b.astype(cfg.mixed_real_dtype),
-        ci2_green_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    fb_2_2 = fb_2_2_a + fb_2_2_b
-    fb_2 = fb_2_1 + fb_2_2
-
-    # overlap
-    overlap_1 = ci1g
-    overlap_2 = gci2g
-    overlap = 1.0 + overlap_1 + overlap_2
-
-    return (fb_0 + fb_1 + fb_2) / overlap
-
-
-def force_bias_kernel_gw_rh(
-    walker: jax.Array,
-    ham_data: HamChol,
-    meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
-) -> jax.Array:
-    c1a = trial_data.c1a
-    c1b = trial_data.c1b
-    c2aa = trial_data.c2aa
-    c2ab = trial_data.c2ab
-    c2bb = trial_data.c2bb
-    norb = trial_data.norb
-    n_oa, n_ob = trial_data.nocc
-    n_va, n_vb = trial_data.nvir
-
-    w = _get_generalized_walker_in_alpha_basis(walker, trial_data)
-    bra = _build_bra_generalized(trial_data)
-
-    # Half green function (U (V^\dag U)^{-1})^T
-    #        n_oa n_va n_ob n_vb
-    # n_oa (  1    2    3    4  )
-    # n_ob (  5    6    7    8  )
-    #
-    green = _half_green_from_overlap_matrix(w, bra.T.conj() @ w)
-
-    # (1, 2)
-    green_aa = green[:n_oa, :norb]
-    # (7, 8)
-    green_bb = green[n_oa:, norb:]
-    # (3, 4)
-    green_ab = green[:n_oa, norb:]
-    # (5, 6)
-    green_ba = green[n_oa:, :norb]
-
-    # (2)
-    green_occ_aa = green_aa[:, n_oa:]
-    # (8)
-    green_occ_bb = green_bb[:, n_ob:]
-    # (4)
-    green_occ_ab = green_ab[:, n_ob:]
-    # (6)
-    green_occ_ba = green_ba[:, n_oa:]
-
-    greenp_aa = jnp.vstack((green_occ_aa, -jnp.eye(n_va)))
-    greenp_bb = jnp.vstack((green_occ_bb, -jnp.eye(n_vb)))
-    greenp_ab = jnp.vstack((green_occ_ab, -jnp.zeros((n_va, n_vb))))
-    greenp_ba = jnp.vstack((green_occ_ba, -jnp.zeros((n_vb, n_va))))
-
-    chol_aa = ham_data.chol
-    chol_bb = meas_ctx.chol_b
-
-    rot_chol_aa = meas_ctx.rot_chol_a
-    rot_chol_bb = meas_ctx.rot_chol_b
-
-    # Ref
-    # nu0 = jnp.einsum("gpq,pq->g", chol[:, :nocc, :], green)
-    nu0 = jnp.einsum("gpq,pq->g", rot_chol_aa, green_aa)
-    nu0 += jnp.einsum("gpq,pq->g", rot_chol_bb, green_bb)
-
-    # Single excitations
-    # nu1 = jnp.einsum("gpq,ia,pq,ia->g", rot_chol, ci1.conj(), green, green_occ)
-    nu1 = jnp.einsum("gpq,ia,pq,ia->g", rot_chol_aa, c1a.conj(), green_aa, green_occ_aa)
-    nu1 += jnp.einsum("gpq,ia,pq,ia->g", rot_chol_aa, c1b.conj(), green_aa, green_occ_bb)
-    nu1 += jnp.einsum("gpq,ia,pq,ia->g", rot_chol_bb, c1a.conj(), green_bb, green_occ_aa)
-    nu1 += jnp.einsum("gpq,ia,pq,ia->g", rot_chol_bb, c1b.conj(), green_bb, green_occ_bb)
-
-    # nu1 -= jnp.einsum("gpq,ia,iq,pa->g", chol, ci1.conj(), green, greenp)
-    nu1 -= jnp.einsum("gpq,ia,iq,pa->g", chol_aa, c1a.conj(), green_aa, greenp_aa)
-    nu1 -= jnp.einsum("gpq,ia,iq,pa->g", chol_aa, c1b.conj(), green_ba, greenp_ab)
-    nu1 -= jnp.einsum("gpq,ia,iq,pa->g", chol_bb, c1a.conj(), green_ab, greenp_ba)
-    nu1 -= jnp.einsum("gpq,ia,iq,pa->g", chol_bb, c1b.conj(), green_bb, greenp_bb)
-
-    # Double excitations
-    # nu2 = 2.0 * jnp.einsum("gpq,iajb,pq,ia,jb->g", rot_chol, ci2.conj(), green, green_occ, green_occ)
-    nu2 = 2.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_aa,
-        c2aa.conj(),
-        green_aa,
-        green_occ_aa,
-        green_occ_aa,
-    )
-    nu2 += 2.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_aa,
-        c2bb.conj(),
-        green_aa,
-        green_occ_bb,
-        green_occ_bb,
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_aa,
-        c2ab.conj(),
-        green_aa,
-        green_occ_aa,
-        green_occ_bb,
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pq,ib,ja->g",
-        rot_chol_aa,
-        c2ab.conj(),
-        green_aa,
-        green_occ_ab,
-        green_occ_ba,
-    )
-    nu2 += 2.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_bb,
-        c2aa.conj(),
-        green_bb,
-        green_occ_aa,
-        green_occ_aa,
-    )
-    nu2 += 2.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_bb,
-        c2bb.conj(),
-        green_bb,
-        green_occ_bb,
-        green_occ_bb,
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pq,ia,jb->g",
-        rot_chol_bb,
-        c2ab.conj(),
-        green_bb,
-        green_occ_aa,
-        green_occ_bb,
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pq,ib,ja->g",
-        rot_chol_bb,
-        c2ab.conj(),
-        green_bb,
-        green_occ_ab,
-        green_occ_ba,
-    )
-
-    # nu2 -= 4.0 * jnp.einsum("gpq,iajb,pa,iq,jb->g", chol, ci2.conj(), greenp, green, green_occ)
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_aa, c2aa.conj(), greenp_aa, green_aa, green_occ_aa
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_aa, c2bb.conj(), greenp_ab, green_ba, green_occ_bb
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_aa, c2ab.conj(), greenp_aa, green_aa, green_occ_bb
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pa,jq,ib->g", chol_aa, c2ab.conj(), greenp_aa, green_ba, green_occ_ab
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pb,iq,ja->g", chol_aa, c2ab.conj(), greenp_ab, green_aa, green_occ_ba
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pb,jq,ia->g", chol_aa, c2ab.conj(), greenp_ab, green_ba, green_occ_aa
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_bb, c2aa.conj(), greenp_ba, green_ab, green_occ_aa
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_bb, c2bb.conj(), greenp_bb, green_bb, green_occ_bb
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pa,iq,jb->g", chol_bb, c2ab.conj(), greenp_ba, green_ab, green_occ_bb
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pa,jq,ib->g", chol_bb, c2ab.conj(), greenp_ba, green_bb, green_occ_ab
-    )
-    nu2 += 4.0 * jnp.einsum(
-        "gpq,iajb,pb,iq,ja->g", chol_bb, c2ab.conj(), greenp_bb, green_ab, green_occ_ba
-    )
-    nu2 -= 4.0 * jnp.einsum(
-        "gpq,iajb,pb,jq,ia->g", chol_bb, c2ab.conj(), greenp_bb, green_bb, green_occ_aa
-    )
-
-    nu2 *= 0.25
-
-    nu = nu0 + nu1 + nu2
-
-    # o1 = jnp.einsum("ia,ia->", ci1.conj(), green_occ)
-    o1 = jnp.einsum("ia,ia->", c1a.conj(), green_occ_aa)
-    o1 += jnp.einsum("ia,ia->", c1b.conj(), green_occ_bb)
-
-    # o2 = 0.5 * jnp.einsum("iajb, ia, jb->", ci2.conj(), green_occ, green_occ)
-    o2 = jnp.einsum("iajb, ia, jb", c2aa, green_occ_aa, green_occ_aa)
-    o2 += jnp.einsum("iajb, ia, jb", c2bb, green_occ_bb, green_occ_bb)
-    o2 += 2.0 * jnp.einsum("iajb, ia, jb", c2ab, green_occ_aa, green_occ_bb)
-    o2 -= 2.0 * jnp.einsum("iajb, ib, ja", c2ab, green_occ_ab, green_occ_ba)
-    o2 = 0.5 * o2
-
-    overlap = 1.0 + o1 + o2
-    nu = nu / overlap
-
-    return nu
-
-
 def energy_kernel_rw_rh(
     walker: jax.Array,
     ham_data: HamChol,
     meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
+    trial_data: UcisdTrial | UcisdKTrial,
 ) -> jax.Array:
+    if isinstance(trial_data, UcisdKTrial):
+        return k_energy_rw_rh(walker, ham_data, UcisdKMeasCtx(meas_ctx), trial_data)
     n_elec_0 = trial_data.nocc[0]
     n_elec_1 = trial_data.nocc[1]
     return energy_kernel_uw_rh(
@@ -467,796 +128,33 @@ def energy_kernel_rw_rh(
     )
 
 
-def energy_kernel_uw_rh(
-    walker: tuple[jax.Array, jax.Array],
-    ham_data: HamChol,
-    meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
-) -> jax.Array:
-    wa, wb = walker
-    n_oa, n_ob = trial_data.nocc
-    n_va, n_vb = trial_data.nvir
-    c1a = trial_data.c1a
-    c1b = trial_data.c1b
-    c2aa = trial_data.c2aa
-    c2ab = trial_data.c2ab
-    c2bb = trial_data.c2bb
-    c_b = trial_data.mo_coeff_b
-
-    cfg = meas_ctx.cfg
-
-    wb = c_b.T @ wb[:, :n_ob]
-    woa = wa[:n_oa, :]  # (n_oa, n_oa)
-    wob = wb[:n_ob, :]  # (n_ob, n_ob)
-
-    green_a = _half_green_from_overlap_matrix(wa, woa)  # (n_oa, norb)
-    green_b = _half_green_from_overlap_matrix(wb, wob)  # (n_ob, norb)
-
-    green_occ_a = green_a[:, n_oa:].copy()
-    green_occ_b = green_b[:, n_ob:].copy()
-    greenp_a = jnp.vstack((green_occ_a, -jnp.eye(n_va)))
-    greenp_b = jnp.vstack((green_occ_b, -jnp.eye(n_vb)))
-
-    lci1_a = meas_ctx.lci1_a
-    lci1_b = meas_ctx.lci1_b
-
-    chol_a = ham_data.chol
-    chol_b = meas_ctx.chol_b
-    rot_chol_a = meas_ctx.rot_chol_a
-    rot_chol_b = meas_ctx.rot_chol_b
-
-    h1_a = (ham_data.h1 + ham_data.h1.T) / 2.0
-    h1_b = meas_ctx.h1_b
-    hg_a = jnp.einsum("pj,pj->", h1_a[:n_oa, :], green_a)
-    hg_b = jnp.einsum("pj,pj->", h1_b[:n_ob, :], green_b)
-    hg = hg_a + hg_b
-
-    # 0 body energy
-    e0 = ham_data.h0
-
-    # 1 body energy
-    # ref
-    e1_0 = hg
-
-    # single excitations
-    ci1g_a = jnp.einsum("pt,pt->", c1a, green_occ_a, optimize="optimal")
-    ci1g_b = jnp.einsum("pt,pt->", c1b, green_occ_b, optimize="optimal")
-    ci1g = ci1g_a + ci1g_b
-    e1_1_1 = ci1g * hg
-    gpc1a = greenp_a @ c1a.T
-    gpc1b = greenp_b @ c1b.T
-    ci1_green_a = gpc1a @ green_a
-    ci1_green_b = gpc1b @ green_b
-    e1_1_2 = -(
-        jnp.einsum("ij,ij->", h1_a, ci1_green_a, optimize="optimal")
-        + jnp.einsum("ij,ij->", h1_b, ci1_green_b, optimize="optimal")
-    )
-    e1_1 = e1_1_1 + e1_1_2
-
-    # double excitations
-    ci2g_a = (
-        jnp.einsum(
-            "ptqu,pt->qu",
-            c2aa.astype(cfg.mixed_real_dtype),
-            green_occ_a.astype(cfg.mixed_complex_dtype),
-        )
-        / 4
-    )
-    ci2g_b = (
-        jnp.einsum(
-            "ptqu,pt->qu",
-            c2bb.astype(cfg.mixed_real_dtype),
-            green_occ_b.astype(cfg.mixed_complex_dtype),
-        )
-        / 4
-    )
-    ci2g_ab_a = jnp.einsum(
-        "ptqu,qu->pt",
-        c2ab.astype(cfg.mixed_real_dtype),
-        green_occ_b.astype(cfg.mixed_complex_dtype),
-    )
-    ci2g_ab_b = jnp.einsum(
-        "ptqu,pt->qu",
-        c2ab.astype(cfg.mixed_real_dtype),
-        green_occ_a.astype(cfg.mixed_complex_dtype),
-    )
-    gci2g_a = jnp.einsum("qu,qu->", ci2g_a, green_occ_a, optimize="optimal")
-    gci2g_b = jnp.einsum("qu,qu->", ci2g_b, green_occ_b, optimize="optimal")
-    gci2g_ab = jnp.einsum("pt,pt->", ci2g_ab_a, green_occ_a, optimize="optimal")
-    gci2g = 2 * (gci2g_a + gci2g_b) + gci2g_ab
-    e1_2_1 = hg * gci2g
-    ci2_green_a = (greenp_a @ ci2g_a.T) @ green_a
-    ci2_green_ab_a = (greenp_a @ ci2g_ab_a.T) @ green_a
-    ci2_green_b = (greenp_b @ ci2g_b.T) @ green_b
-    ci2_green_ab_b = (greenp_b @ ci2g_ab_b.T) @ green_b
-    e1_2_2_a = -jnp.einsum("ij,ij->", h1_a, 4 * ci2_green_a + ci2_green_ab_a, optimize="optimal")
-    e1_2_2_b = -jnp.einsum("ij,ij->", h1_b, 4 * ci2_green_b + ci2_green_ab_b, optimize="optimal")
-    e1_2_2 = e1_2_2_a + e1_2_2_b
-    e1_2 = e1_2_1 + e1_2_2
-
-    e1 = e1_0 + e1_1 + e1_2
-
-    # two body energy
-    # ref
-    lg_a = jnp.einsum("gpj,pj->g", rot_chol_a, green_a, optimize="optimal")
-    lg_b = jnp.einsum("gpj,pj->g", rot_chol_b, green_b, optimize="optimal")
-    e2_0_1 = ((lg_a + lg_b) @ (lg_a + lg_b)) / 2.0
-    lg1_a = jnp.einsum("gpj,qj->gpq", rot_chol_a, green_a, optimize="optimal")
-    lg1_b = jnp.einsum("gpj,qj->gpq", rot_chol_b, green_b, optimize="optimal")
-    e2_0_2 = (
-        -(jnp.sum(jax.vmap(lambda x: x * x.T)(lg1_a)) + jnp.sum(jax.vmap(lambda x: x * x.T)(lg1_b)))
-        / 2.0
-    )
-    e2_0 = e2_0_1 + e2_0_2
-
-    # single excitations
-    e2_1_1 = e2_0 * ci1g
-    lci1g_a = jnp.einsum(
-        "gij,ij->g",
-        chol_a.astype(cfg.mixed_real_dtype),
-        ci1_green_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    lci1g_b = jnp.einsum(
-        "gij,ij->g",
-        chol_b.astype(cfg.mixed_real_dtype),
-        ci1_green_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    e2_1_2 = -((lci1g_a + lci1g_b) @ (lg_a + lg_b))
-    ci1g1_a = c1a @ green_occ_a.T
-    ci1g1_b = c1b @ green_occ_b.T
-    e2_1_3_1 = jnp.einsum("gpq,gqr,rp->", lg1_a, lg1_a, ci1g1_a, optimize="optimal") + jnp.einsum(
-        "gpq,gqr,rp->", lg1_b, lg1_b, ci1g1_b, optimize="optimal"
-    )
-    lci1g_a = jnp.einsum("gip,qi->gpq", lci1_a, green_a, optimize="optimal")
-    lci1g_b = jnp.einsum("gip,qi->gpq", lci1_b, green_b, optimize="optimal")
-    e2_1_3_2 = -jnp.einsum("gpq,gqp->", lci1g_a, lg1_a, optimize="optimal") - jnp.einsum(
-        "gpq,gqp->", lci1g_b, lg1_b, optimize="optimal"
-    )
-    e2_1_3 = e2_1_3_1 + e2_1_3_2
-    e2_1 = e2_1_1 + e2_1_2 + e2_1_3
-
-    # double excitations
-    e2_2_1 = e2_0 * gci2g
-    lci2g_a = jnp.einsum(
-        "gij,ij->g",
-        chol_a.astype(cfg.mixed_real_dtype),
-        8 * ci2_green_a.astype(cfg.mixed_complex_dtype)
-        + 2 * ci2_green_ab_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    lci2g_b = jnp.einsum(
-        "gij,ij->g",
-        chol_b.astype(cfg.mixed_real_dtype),
-        8 * ci2_green_b.astype(cfg.mixed_complex_dtype)
-        + 2 * ci2_green_ab_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    e2_2_2_1 = -((lci2g_a + lci2g_b) @ (lg_a + lg_b)) / 2.0
-
-    if cfg.memory_mode == "low":
-
-        def scan_over_chol(carry, x):
-            chol_a_i, rot_chol_a_i, chol_b_i, rot_chol_b_i = x
-            gl_a_i = jnp.einsum("pj,ji->pi", green_a, chol_a_i, optimize="optimal")
-            gl_b_i = jnp.einsum("pj,ji->pi", green_b, chol_b_i, optimize="optimal")
-            lci2_green_a_i = jnp.einsum(
-                "pi,ji->pj",
-                rot_chol_a_i,
-                8 * ci2_green_a + 2 * ci2_green_ab_a,
-                optimize="optimal",
-            )
-            lci2_green_b_i = jnp.einsum(
-                "pi,ji->pj",
-                rot_chol_b_i,
-                8 * ci2_green_b + 2 * ci2_green_ab_b,
-                optimize="optimal",
-            )
-            carry[0] += 0.5 * (
-                jnp.einsum("pi,pi->", gl_a_i, lci2_green_a_i, optimize="optimal")
-                + jnp.einsum("pi,pi->", gl_b_i, lci2_green_b_i, optimize="optimal")
-            )
-            glgp_a_i = jnp.einsum("pi,it->pt", gl_a_i, greenp_a, optimize="optimal").astype(
-                cfg.mixed_complex_dtype_testing
-            )
-            glgp_b_i = jnp.einsum("pi,it->pt", gl_b_i, greenp_b, optimize="optimal").astype(
-                cfg.mixed_complex_dtype_testing
-            )
-            l2ci2_a = 0.5 * jnp.einsum(
-                "pt,qu,ptqu->",
-                glgp_a_i,
-                glgp_a_i,
-                c2aa.astype(cfg.mixed_real_dtype_testing),
-                optimize="optimal",
-            )
-            l2ci2_b = 0.5 * jnp.einsum(
-                "pt,qu,ptqu->",
-                glgp_b_i,
-                glgp_b_i,
-                c2bb.astype(cfg.mixed_real_dtype_testing),
-                optimize="optimal",
-            )
-            l2c2ab = jnp.einsum(
-                "pt,qu,ptqu->",
-                glgp_a_i,
-                glgp_b_i,
-                c2ab.astype(cfg.mixed_real_dtype_testing),
-                optimize="optimal",
-            )
-            carry[1] += l2ci2_a + l2ci2_b + l2c2ab
-            return carry, 0.0
-
-        [e2_2_2_2, e2_2_3], _ = jax.lax.scan(
-            scan_over_chol, [0.0, 0.0], (chol_a, rot_chol_a, chol_b, rot_chol_b)
-        )
-    else:
-        gl_a = jnp.einsum(
-            "pj,gji->gpi",
-            green_a.astype(cfg.mixed_complex_dtype),
-            chol_a.astype(cfg.mixed_real_dtype),
-            optimize="optimal",
-        )
-        gl_b = jnp.einsum(
-            "pj,gji->gpi",
-            green_b.astype(cfg.mixed_complex_dtype),
-            chol_b.astype(cfg.mixed_real_dtype),
-            optimize="optimal",
-        )
-        lci2_green_a = jnp.einsum(
-            "gpi,ji->gpj",
-            rot_chol_a,
-            8 * ci2_green_a + 2 * ci2_green_ab_a,
-            optimize="optimal",
-        )
-        lci2_green_b = jnp.einsum(
-            "gpi,ji->gpj",
-            rot_chol_b,
-            8 * ci2_green_b + 2 * ci2_green_ab_b,
-            optimize="optimal",
-        )
-        e2_2_2_2 = 0.5 * (
-            jnp.einsum("gpi,gpi->", gl_a, lci2_green_a, optimize="optimal")
-            + jnp.einsum("gpi,gpi->", gl_b, lci2_green_b, optimize="optimal")
-        )
-        glgp_a = jnp.einsum("gpi,it->gpt", gl_a, greenp_a, optimize="optimal").astype(
-            cfg.mixed_complex_dtype_testing
-        )
-        glgp_b = jnp.einsum("gpi,it->gpt", gl_b, greenp_b, optimize="optimal").astype(
-            cfg.mixed_complex_dtype_testing
-        )
-        l2ci2_a = 0.5 * jnp.einsum(
-            "gpt,gqu,ptqu->g",
-            glgp_a,
-            glgp_a,
-            c2aa.astype(cfg.mixed_real_dtype_testing),
-            optimize="optimal",
-        )
-        l2ci2_b = 0.5 * jnp.einsum(
-            "gpt,gqu,ptqu->g",
-            glgp_b,
-            glgp_b,
-            c2bb.astype(cfg.mixed_real_dtype_testing),
-            optimize="optimal",
-        )
-        l2c2ab = jnp.einsum(
-            "gpt,gqu,ptqu->g",
-            glgp_a,
-            glgp_b,
-            c2ab.astype(cfg.mixed_real_dtype_testing),
-            optimize="optimal",
-        )
-        e2_2_3 = l2ci2_a.sum() + l2ci2_b.sum() + l2c2ab.sum()
-
-    e2_2_2 = e2_2_2_1 + e2_2_2_2
-    e2_2 = e2_2_1 + e2_2_2 + e2_2_3
-
-    e2 = e2_0 + e2_1 + e2_2
-
-    # overlap
-    overlap_1 = ci1g  # jnp.einsum("ia,ia", ci1, green_occ)
-    overlap_2 = gci2g
-    overlap = 1.0 + overlap_1 + overlap_2
-    return (e1 + e2) / overlap + e0
-
-
-def energy_kernel_gw_rh(
+def force_bias_kernel_rw_rh(
     walker: jax.Array,
     ham_data: HamChol,
     meas_ctx: UcisdMeasCtx,
-    trial_data: UcisdTrial,
+    trial_data: UcisdTrial | UcisdKTrial,
 ) -> jax.Array:
-    norb = trial_data.norb
-    n_oa, n_ob = trial_data.nocc
-    n_va, n_vb = trial_data.nvir
-    c1a = trial_data.c1a
-    c1b = trial_data.c1b
-    c2aa = trial_data.c2aa
-    c2ab = trial_data.c2ab
-    c2bb = trial_data.c2bb
-
-    cfg = meas_ctx.cfg
-
-    w = _get_generalized_walker_in_alpha_basis(walker, trial_data)
-    bra = _build_bra_generalized(trial_data)
-
-    # Half green function (U (V^\dag U)^{-1})^T
-    #        n_oa n_va n_ob n_vb
-    # n_oa (  1    2    3    4  )
-    # n_ob (  5    6    7    8  )
-    #
-    green = _half_green_from_overlap_matrix(w, bra.T.conj() @ w)
-
-    # (1, 2)
-    green_aa = green[:n_oa, :norb]
-    # (7, 8)
-    green_bb = green[n_oa:, norb:]
-    # (3, 4)
-    green_ab = green[:n_oa, norb:]
-    # (5, 6)
-    green_ba = green[n_oa:, :norb]
-
-    # (2)
-    green_occ_aa = green_aa[:, n_oa:]
-    # (8)
-    green_occ_bb = green_bb[:, n_ob:]
-    # (4)
-    green_occ_ab = green_ab[:, n_ob:]
-    # (6)
-    green_occ_ba = green_ba[:, n_oa:]
-
-    green_occ = jnp.block([[green_occ_aa, green_occ_ab], [green_occ_ba, green_occ_bb]])
-
-    greenp_aa = jnp.vstack((green_occ_aa, -jnp.eye(n_va)))
-    greenp_bb = jnp.vstack((green_occ_bb, -jnp.eye(n_vb)))
-    greenp_ab = jnp.vstack((green_occ_ab, -jnp.zeros((n_va, n_vb))))
-    greenp_ba = jnp.vstack((green_occ_ba, -jnp.zeros((n_vb, n_va))))
-
-    greenp = jnp.block([[greenp_aa, greenp_ab], [greenp_ba, greenp_bb]])
-
-    h1_aa = ham_data.h1
-    h1_bb = meas_ctx.h1_b
-    # h1 = la.block_diag(h1_aa, h1_bb)
-
-    rot_h1_aa = h1_aa[:n_oa, :]
-    rot_h1_bb = h1_bb[:n_ob, :]
-    # rot_h1 = la.block_diag(rot_h1_aa, rot_h1_bb)
-
-    chol_aa = ham_data.chol
-    chol_bb = meas_ctx.chol_b
-    nchol = jnp.shape(chol_aa)[0]
-
-    # def chol_block(i):
-    #    return la.block_diag(chol_aa[i], chol_bb[i])
-
-    # chol = jax.vmap(chol_block)(jnp.arange(nchol))
-
-    rot_chol_aa = chol_aa[:, :n_oa, :]
-    rot_chol_bb = chol_bb[:, :n_ob, :]
-
-    # def rot_chol_block(i):
-    #    return la.block_diag(rot_chol_aa[i], rot_chol_bb[i])
-
-    # rot_chol = jax.vmap(rot_chol_block)(jnp.arange(nchol))
-
-    # ci1 = la.block_diag(c1a, c1b)
-
-    # ci2 = jnp.zeros((n_oa + n_ob, n_va + n_vb, n_oa + n_ob, n_va + n_vb))
-    # ci2 = lax.dynamic_update_slice(ci2, c2aa, (0, 0, 0, 0))
-    # ci2 = lax.dynamic_update_slice(ci2, c2bb, (n_oa, n_va, n_oa, n_va))
-    # ci2 = lax.dynamic_update_slice(ci2, c2ab, (0, 0, n_oa, n_va))
-    # ci2 = lax.dynamic_update_slice(
-    #    ci2, -jnp.einsum("iajb->jaib", c2ab), (n_oa, 0, 0, n_va)
-    # )
-    # ci2 = lax.dynamic_update_slice(
-    #    ci2, -jnp.einsum("iajb->ibja", c2ab), (0, n_va, n_oa, 0)
-    # )
-    # ci2 = lax.dynamic_update_slice(
-    #    ci2, jnp.einsum("iajb->jbia", c2ab), (n_oa, n_va, 0, 0)
-    # )
-
-    GRCaa = jnp.einsum("ir,gpr->igp", green[:, :norb], rot_chol_aa, optimize="optimal")
-    GRCbb = jnp.einsum("ir,gpr->igp", green[:, norb:], rot_chol_bb, optimize="optimal")
-    GRC = jnp.concatenate((GRCaa, GRCbb), axis=2)
-
-    GCaa = jnp.einsum("ps,gqs->pgq", green[:, :norb], chol_aa, optimize="optimal")
-    GCbb = jnp.einsum("ps,gqs->pgq", green[:, norb:], chol_bb, optimize="optimal")
-    GC = jnp.concatenate((GCaa, GCbb), axis=2)
-
-    GC_GRC = jnp.einsum("pgq,igp->qi", GC, GRC, optimize="optimal")
-
-    GRC_gaa = jnp.einsum("qs,gqs->g", green[:n_oa, :norb], rot_chol_aa, optimize="optimal")
-    GRC_gbb = jnp.einsum("qs,gqs->g", green[n_oa:, norb:], rot_chol_bb, optimize="optimal")
-    GRC_g = GRC_gaa + GRC_gbb
-
-    GpC1aa = jnp.einsum("qa,ia->qi", greenp[:, :n_va], c1a, optimize="optimal")
-    GpC1bb = jnp.einsum("qa,ia->qi", greenp[:, n_va:], c1b, optimize="optimal")
-    GpC1 = jnp.concatenate((GpC1aa, GpC1bb), axis=1)
-
-    GoC1aa = jnp.einsum("ia,ia->", green_occ[:n_oa, :n_va], c1a, optimize="optimal")
-    GoC1bb = jnp.einsum("ia,ia->", green_occ[n_oa:, n_va:], c1b, optimize="optimal")
-    GoC1 = GoC1aa + GoC1bb
-
-    GpC1G = jnp.einsum("qi,is->qs", GpC1, green, optimize="optimal")
-    GpC1GCaa = jnp.einsum("qs,gqs->g", GpC1G[:norb, :norb], chol_aa, optimize="optimal")
-    GpC1GCbb = jnp.einsum("qs,gqs->g", GpC1G[norb:, norb:], chol_bb, optimize="optimal")
-    GpC1GC = GpC1GCaa + GpC1GCbb
-
-    Caaaa = jnp.einsum(
-        "ja,iajb->ib",
-        green_occ[:n_oa, :n_va],
-        c2aa,
-        optimize="optimal",
+    """Calculates force bias < psi_T | chol_gamma | walker > / < psi_T | walker >"""
+    if isinstance(trial_data, UcisdKTrial):
+        return k_force_bias_rw_rh(walker, ham_data, UcisdKMeasCtx(meas_ctx), trial_data)
+    n_elec_0 = trial_data.nocc[0]
+    n_elec_1 = trial_data.nocc[1]
+    return force_bias_kernel_uw_rh(
+        (walker[:, :n_elec_0], walker[:, :n_elec_1]), ham_data, meas_ctx, trial_data
     )
-    Caabb = jnp.einsum(
-        "ja,iajb->ib",
-        green_occ[n_oa:, :n_va],
-        c2ab,
-        optimize="optimal",
-    )
-    Cbbaa = jnp.einsum(
-        "ja,iajb->ib",
-        green_occ[:n_oa, n_va:],
-        jnp.einsum("iajb->jbia", c2ab),
-        optimize="optimal",
-    )
-    Cabba = jnp.einsum(
-        "ja,iajb->ib",
-        green_occ[n_oa:, n_va:],
-        -jnp.einsum("iajb->ibja", c2ab),
-        optimize="optimal",
-    )
-    Cbaab = jnp.einsum(
-        "ja,iajb->ib",
-        green_occ[:n_oa, :n_va],
-        -jnp.einsum("iajb->jaib", c2ab),
-        optimize="optimal",
-    )
-    Cbbbb = jnp.einsum("ja,iajb->ib", green_occ[n_oa:, n_va:], c2bb, optimize="optimal")
-
-    CGo = jnp.zeros((n_oa + n_ob, n_va + n_vb), dtype=Caaaa.dtype)
-    CGo = lax.dynamic_update_slice(CGo, Caaaa + Cabba, (0, 0))
-    CGo = lax.dynamic_update_slice(CGo, Caabb, (0, n_va))
-    CGo = lax.dynamic_update_slice(CGo, Cbbaa, (n_oa, 0))
-    CGo = lax.dynamic_update_slice(CGo, Cbbbb + Cbaab, (n_oa, n_va))
-
-    # 0 body energy
-    e0 = ham_data.h0
-
-    # 1 body energy
-    # ref
-    e1_0aa = jnp.einsum("pq,pq->", rot_h1_aa, green[:n_oa, :norb], optimize="optimal")
-    e1_0bb = jnp.einsum("pq,pq->", rot_h1_bb, green[n_oa:, norb:], optimize="optimal")
-    e1_0 = e1_0aa + e1_0bb
-
-    # single excitations
-    # e1_1 = jnp.einsum("pq,ia,pq,ia->", rot_h1, ci1.conj(), green, green_occ)
-    # e1_1_0 = jnp.einsum("pq,ia,pq,ia->", rot_h1, ci1, green, green_occ)
-
-    Aaa = jnp.einsum("pq,pq->", rot_h1_aa, green[:n_oa, :norb], optimize="optimal")
-    Abb = jnp.einsum("pq,pq->", rot_h1_bb, green[n_oa:, norb:], optimize="optimal")
-    A = Aaa + Abb
-
-    Baa = jnp.einsum("ia,ia->", c1a, green_occ[:n_oa, :n_va], optimize="optimal")
-    Bbb = jnp.einsum("ia,ia->", c1b, green_occ[n_oa:, n_va:], optimize="optimal")
-    B = Baa + Bbb
-    e1_1_0 = A * B
-
-    # e1_1 -= jnp.einsum("pq,ia,iq,pa->", h1, ci1.conj(), green, greenp)
-    # e1_1_1 = -jnp.einsum("pq,ia,iq,pa->", h1, ci1, green, greenp)
-
-    Aaa = jnp.einsum("iq,pq->ip", green[:, :norb], h1_aa, optimize="optimal")
-    Abb = jnp.einsum("iq,pq->ip", green[:, norb:], h1_bb, optimize="optimal")
-    A = jnp.concatenate((Aaa, Abb), axis=1)
-    B = jnp.einsum("ip,pa->ia", A, greenp)
-    e1_1_1aa = -jnp.einsum("ia,ia->", B[:n_oa, :n_va], c1a, optimize="optimal")
-    e1_1_1bb = -jnp.einsum("ia,ia->", B[n_oa:, n_va:], c1b, optimize="optimal")
-    e1_1_1 = e1_1_1aa + e1_1_1bb
-
-    e1_1 = e1_1_0 + e1_1_1
-
-    ## double excitations
-    # e1_2 = 2.0 * jnp.einsum("rq,rq,iajb,ia,jb", rot_h1, green, ci2.conj(), green_occ, green_occ)
-    # e1_2_0 = 2.0 * jnp.einsum(
-    #    "rq,rq,iajb,ia,jb", rot_h1, green, ci2, green_occ, green_occ
-    # )
-
-    Aaa = jnp.einsum("rq,rq->", rot_h1_aa, green[:n_oa, :norb], optimize="optimal")
-    Abb = jnp.einsum("rq,rq->", rot_h1_bb, green[n_oa:, norb:], optimize="optimal")
-    A = Aaa + Abb
-
-    e1_2_0 = 2.0 * A * jnp.einsum("jb,jb", -CGo, green_occ)
-
-    # e1i_2 -= 4.0 * jnp.einsum("pq,iajb,pa,iq,jb", h1, ci2.conj(), greenp, green, green_occ)
-    # e1_2_1 = -4.0 * jnp.einsum(
-    #    "pq,iajb,pa,iq,jb", h1, ci2, greenp, green, green_occ
-    # )
-
-    Aaa = jnp.einsum("iq,pq->ip", green[:, :norb], h1_aa, optimize="optimal")
-    Abb = jnp.einsum("iq,pq->ip", green[:, norb:], h1_bb, optimize="optimal")
-    A = jnp.concatenate((Aaa, Abb), axis=1)
-
-    e1_2_1 = -4.0 * jnp.einsum("ip,ia,pa", A, -CGo, greenp, optimize="optimal")
-
-    e1_2 = e1_2_0 + e1_2_1
-    e1_2 *= 0.25
-
-    # 2 body energy
-    # ref
-    # f = jnp.einsum("gij,jk->gik", rot_chol, green.T, optimize="optimal")
-    faa = jnp.einsum("gij,jk->gik", rot_chol_aa, green[:, :norb].T, optimize="optimal")
-    fbb = jnp.einsum("gij,jk->gik", rot_chol_bb, green[:, norb:].T, optimize="optimal")
-    f = jnp.concatenate((faa, fbb), axis=1)
-    c = vmap(jnp.trace)(f)
-    exc = jnp.sum(vmap(lambda x: x * x.T)(f))
-    e2_0 = (jnp.sum(c * c) - exc) / 2.0
-
-    # single excitations
-    # e2_1 = jnp.einsum( "gpr,gqs,ia,ir,ps,qa->", chol[:, :nocc, :], chol[:, :, :], ci1.conj(), green, green, greenp)
-    # e2_1 = jnp.einsum(
-    #    "gpr,gqs,ia,ir,ps,qa->", rot_chol, chol, ci1, green, green, greenp
-    # )
-
-    A = jnp.einsum("qi,qa->ia", GC_GRC, greenp, optimize="optimal")
-
-    e2_1aa = jnp.einsum("ia,ia->", A[:n_oa, :n_va], c1a, optimize="optimal")
-    e2_1bb = jnp.einsum("ia,ia->", A[n_oa:, n_va:], c1b, optimize="optimal")
-
-    e2_1 = e2_1aa + e2_1bb
-
-    # e2_1 -= jnp.einsum( "gpr,gqs,ia,pr,is,qa->", chol[:, :nocc, :], chol[:, :, :], ci1.conj(), green, green, greenp)
-    # e2_1 -= jnp.einsum(
-    #    "gpr,gqs,ia,pr,is,qa->", rot_chol, chol, ci1, green, green, greenp
-    # )
-
-    e2_1 -= jnp.einsum("g,g->", GRC_g, GpC1GC, optimize="optimal")
-
-    # e2_1 -= jnp.einsum( "gpr,gqs,ia,ir,pa,qs->", chol[:, :, :], chol[:, :nocc, :], ci1.conj(), green, greenp, green)
-    # e2_1 -= jnp.einsum(
-    #    "gpr,gqs,ia,ir,pa,qs->", chol, rot_chol, ci1, green, greenp, green
-    # )
-
-    e2_1 -= jnp.einsum("g,g->", GpC1GC, GRC_g, optimize="optimal")
-
-    # e2_1 += jnp.einsum( "gpr,gqs,ia,qr,is,pa->", chol[:, :, :], chol[:, :nocc, :], ci1.conj(), green, green, greenp)
-    # e2_1 += jnp.einsum(
-    #    "gpr,gqs,ia,qr,is,pa->", chol, rot_chol, ci1, green, green, greenp
-    # )
-
-    e2_1 += e2_1aa + e2_1bb
-
-    # e2_1 += jnp.einsum( "gpr,gqs,ia,pr,ia,qs->", chol[:, :nocc, :], chol[:, :nocc, :], ci1.conj(), green, green_occ, green)
-    # e2_1 += jnp.einsum(
-    #    "gpr,gqs,ia,pr,ia,qs->", rot_chol, rot_chol, ci1, green, green_occ, green
-    # )
-
-    e2_1 += GoC1 * jnp.einsum("g,g->", GRC_g, GRC_g, optimize="optimal")
-
-    # e2_1 -= jnp.einsum( "gpr,gqs,ia,qr,ia,ps->", chol[:, :nocc, :], chol[:, :nocc, :], ci1.conj(), green, green_occ, green)
-    # e2_1 -= jnp.einsum(
-    #    "gpr,gqs,ia,qr,ia,ps->", rot_chol, rot_chol, ci1, green, green_occ, green
-    # )
-
-    Aaa = jnp.einsum("qgp,gqs->ps", GRC[:n_oa, :, :], rot_chol_aa, optimize="optimal")
-    Abb = jnp.einsum("qgp,gqs->ps", GRC[n_oa:, :, :], rot_chol_bb, optimize="optimal")
-    A = jnp.concatenate((Aaa, Abb), axis=1)
-
-    e2_1 -= GoC1 * jnp.einsum("ps,ps->", A, green, optimize="optimal")
-
-    e2_1 *= 0.5
-
-    ## double excitations
-    # e2_2 = 2.0 * jnp.einsum("gpr,gqs,iajb,ir,js,pa,qb->", chol, chol, ci2.conj(), green, green, greenp, greenp)
-    # e2_2 = 2.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,ir,js,pa,qb->", chol, chol, ci2, green, green, greenp, greenp
-    # )
-
-    B = jnp.einsum(
-        "igp,pa->iga",
-        GC,
-        greenp,
-        optimize="optimal",
-    ).astype(cfg.mixed_complex_dtype_testing)
-
-    Caaaa = jnp.einsum(
-        "iga,iajb->gjb",
-        B[:n_oa, :, :n_va],
-        c2aa.astype(cfg.mixed_complex_dtype_testing),
-        optimize="optimal",
-    )
-    Caabb = jnp.einsum(
-        "iga,iajb->gjb",
-        B[:n_oa, :, :n_va],
-        c2ab.astype(cfg.mixed_complex_dtype_testing),
-        optimize="optimal",
-    )
-    Cbbaa = jnp.einsum(
-        "iga,iajb->gjb",
-        B[n_oa:, :, n_va:],
-        jnp.einsum("iajb->jbia", c2ab.astype(cfg.mixed_complex_dtype_testing)),
-        optimize="optimal",
-    )
-    Cabba = jnp.einsum(
-        "iga,iajb->gjb",
-        B[:n_oa, :, n_va:],
-        -jnp.einsum("iajb->ibja", c2ab.astype(cfg.mixed_complex_dtype_testing)),
-        optimize="optimal",
-    )
-    Cbaab = jnp.einsum(
-        "iga,iajb->gjb",
-        B[n_oa:, :, :n_va],
-        -jnp.einsum("iajb->jaib", c2ab.astype(cfg.mixed_complex_dtype_testing)),
-        optimize="optimal",
-    )
-    Cbbbb = jnp.einsum(
-        "iga,iajb->gjb",
-        B[n_oa:, :, n_va:],
-        c2bb.astype(cfg.mixed_complex_dtype_testing),
-        optimize="optimal",
-    )
-
-    C = jnp.zeros((nchol, n_oa + n_ob, n_va + n_vb), dtype=Caaaa.dtype)
-    C = lax.dynamic_update_slice(C, Caaaa + Cbbaa, (0, 0, 0))
-    C = lax.dynamic_update_slice(C, Cabba, (0, n_oa, 0))
-    C = lax.dynamic_update_slice(C, Cbaab, (0, 0, n_va))
-    C = lax.dynamic_update_slice(C, Cbbbb + Caabb, (0, n_oa, n_va))
-
-    D = jnp.einsum("gjb,qb->gjq", C, greenp, optimize="optimal")
-
-    Eaa = jnp.einsum("gjq,gqs->js", D[:, :, :norb], chol_aa, optimize="optimal")
-    Ebb = jnp.einsum("gjq,gqs->js", D[:, :, norb:], chol_bb, optimize="optimal")
-    E = jnp.concatenate((Eaa, Ebb), axis=1)
-
-    e2_2 = 2.0 * jnp.einsum("js,js->", E, green, optimize="optimal")
-
-    # e2_2 -= 2.0 * jnp.einsum("gpr,gqs,iajb,ir,ps,ja,qb->", chol[:, :nocc, :], chol, ci2.conj(), green, green, green_occ, greenp)
-    # e2_2 -= 2.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,ir,ps,ja,qb->",
-    #    rot_chol,
-    #    chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    greenp,
-    # )
-
-    e2_2 -= 2.0 * jnp.einsum("igp,pgq,ib,qb->", GRC, GC, CGo, greenp, optimize="optimal")
-
-    # e2_2 += 2.0 * jnp.einsum("gpr,gqs,iajb,ir,qs,ja,pb->", chol, chol[:, :nocc, :], ci2.conj(), green, green, green_occ, greenp)
-    # e2_2 += 2.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,ir,qs,ja,pb->",
-    #    chol,
-    #    rot_chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    greenp,
-    # )
-
-    B = jnp.einsum("ib,pb->ip", CGo, greenp, optimize="optimal")
-    C = jnp.einsum("ip,ir->pr", B, green, optimize="optimal")
-
-    Iaa = jnp.einsum("pr,gpr->g", C[:norb, :norb], chol_aa, optimize="optimal")
-    Ibb = jnp.einsum("pr,gpr->g", C[norb:, norb:], chol_bb, optimize="optimal")
-    I = Iaa + Ibb
-
-    e2_2 += 2.0 * jnp.einsum("g,g->", I, GRC_g, optimize="optimal")
-
-    ## P_ij
-    e2_2 *= 2.0
-
-    # e2_2 += 4.0 * jnp.einsum("gpr,gqs,iajb,pr,is,ja,qb->", chol[:, :nocc, :], chol, ci2.conj(), green, green, green_occ, greenp)
-    # e2_2 += 4.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,pr,is,ja,qb->",
-    #    rot_chol,
-    #    chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    greenp,
-    # )
-
-    e2_2 += 4.0 * jnp.einsum(
-        "g,g->",
-        GRC_g,
-        I,
-        optimize="optimal",
-    )
-
-    # e2_2 += 2.0 * jnp.einsum("gpr,gqs,iajb,pr,qs,ia,jb->", chol[:, :nocc, :], chol[:, :nocc, :], ci2.conj(), green, green, green_occ, green_occ)
-    # e2_2 += 2.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,pr,qs,ia,jb->",
-    #    rot_chol,
-    #    rot_chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    green_occ,
-    # )
-
-    e2_2 += 2.0 * jnp.einsum(
-        "g,g,jb,jb->",
-        GRC_g,
-        GRC_g,
-        -CGo,  # - because ia,iajb->jb instead of ja,iajb->ib
-        green_occ,
-        optimize="optimal",
-    )
-
-    ## P_pq
-    # e2_2 -= 4.0 * jnp.einsum("gpr,gqs,iajb,qr,is,ja,pb->", chol, chol[:, :nocc, :], ci2.conj(), green, green, green_occ, greenp)
-    # e2_2 -= 4.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,qr,is,ja,pb->",
-    #    chol,
-    #    rot_chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    greenp,
-    # )
-
-    e2_2 -= 4.0 * jnp.einsum(
-        "pi,ib,pb->",
-        GC_GRC,
-        CGo,
-        greenp,
-        optimize="optimal",
-    )
-
-    # e2_2 -= 2.0 * jnp.einsum("gpr,gqs,iajb,qr,ps,ia,jb->", chol[:, :nocc, :], chol[:, :nocc, :], ci2.conj(), green, green, green_occ, green_occ)
-    # e2_2 -= 2.0 * jnp.einsum(
-    #    "gpr,gqs,iajb,qr,ps,ia,jb->",
-    #    rot_chol,
-    #    rot_chol,
-    #    ci2,
-    #    green,
-    #    green,
-    #    green_occ,
-    #    green_occ,
-    # )
-
-    Aaa = jnp.einsum("qgp,gqs->ps", GRC[:n_oa, :, :], rot_chol_aa, optimize="optimal")
-    Abb = jnp.einsum("qgp,gqs->ps", GRC[n_oa:, :, :], rot_chol_bb, optimize="optimal")
-    A = jnp.concatenate((Aaa, Abb), axis=1)
-
-    e2_2 -= 2.0 * jnp.einsum(
-        "ps,jb,ps,jb->",
-        A,
-        -CGo,
-        green,
-        green_occ,
-        optimize="optimal",
-    )
-
-    e2_2 *= 0.5 * 0.25
-
-    e = e1_0 + e1_1 + e1_2 + e2_0 + e2_1 + e2_2
-    o1 = jnp.einsum("ia,ia", c1a, green_occ_aa) + jnp.einsum("ia,ia", c1b, green_occ_bb)
-    o2 = jnp.einsum("iajb, ia, jb", c2aa, green_occ_aa, green_occ_aa)
-    o2 += jnp.einsum("iajb, ia, jb", c2bb, green_occ_bb, green_occ_bb)
-    o2 += 2.0 * jnp.einsum("iajb, ia, jb", c2ab, green_occ_aa, green_occ_bb)
-    o2 -= 2.0 * jnp.einsum("iajb, ib, ja", c2ab, green_occ_ab, green_occ_ba)
-    overlap = 1.0 + o1 + 0.5 * o2
-    e = e / overlap
-
-    return e + e0
 
 
 def build_meas_ctx(
-    ham_data: HamChol, trial_data: UcisdTrial, cfg: UcisdMeasCfg = UcisdMeasCfg()
+    ham_data: HamChol, trial_data: UcisdTrial | UcisdKTrial, cfg: UcisdMeasCfg = UcisdMeasCfg()
 ) -> UcisdMeasCtx:
     if ham_data.basis != "restricted":
         raise ValueError("UCISD MeasOps currently assumes HamChol.basis == 'restricted'.")
+    cfg = replace(cfg, chol_mesh=cholesky_model_mesh(ham_data.chol))
     n_oa, n_ob = trial_data.nocc
     cb = trial_data.mo_coeff_b  # (norb, nocc[1])
     cbH = trial_data.mo_coeff_b.conj().T  # (nocc[1], norb)
     h1_b = 0.5 * (cbH @ (ham_data.h1 + ham_data.h1.T) @ cb)
-    chol_b = jnp.einsum("pi,gij,jq->gpq", cbH, ham_data.chol, cb)
+    chol_b = transform_cholesky(ham_data.chol, left=cbH, right=cb)
     rot_h1_a = ham_data.h1[:n_oa, :]  # (nocc[0], norb)
     rot_h1_b = ham_data.h1[:n_ob, :]  # (nocc[1], norb)
     rot_chol_a = ham_data.chol[:, :n_oa, :]
@@ -1264,17 +162,11 @@ def build_meas_ctx(
     rot_chol_flat_a = rot_chol_a.reshape(rot_chol_a.shape[0], -1)
     rot_chol_flat_b = rot_chol_b.reshape(rot_chol_b.shape[0], -1)
 
-    lci1_a = jnp.einsum(
-        "git,pt->gip",
-        ham_data.chol[:, :, n_oa:],
-        trial_data.c1a,
-        optimize="optimal",
+    lci1_a = transform_cholesky(
+        ham_data.chol, right=trial_data.c1a.T, column_slice=(n_oa, n_oa + trial_data.nvir[0])
     )
-    lci1_b = jnp.einsum(
-        "git,pt->gip",
-        chol_b[:, :, n_ob:],
-        trial_data.c1b,
-        optimize="optimal",
+    lci1_b = transform_cholesky(
+        chol_b, right=trial_data.c1b.T, column_slice=(n_ob, n_ob + trial_data.nvir[1])
     )
     return UcisdMeasCtx(
         h1_b=h1_b,
@@ -1296,11 +188,20 @@ def make_ucisd_meas_ops(
     memory_mode: str = "high",
     mixed_precision: bool = True,
     testing: bool = False,
+    *,
+    chol_batch_size: int = 64,
 ) -> MeasOps:
+    """Build UCISD measurements.
+
+    For restricted/unrestricted walkers, ``memory_mode="low"`` batches doubles
+    over ``chol_batch_size`` Cholesky vectors. Generalized walkers retain their
+    existing full-Cholesky kernel.
+    """
     wk = sys.walker_kind.lower()
 
     cfg = UcisdMeasCfg(
         memory_mode=memory_mode,
+        chol_batch_size=chol_batch_size,
         mixed_real_dtype=jnp.float32 if mixed_precision else jnp.float64,
         mixed_complex_dtype=jnp.complex64 if mixed_precision else jnp.complex128,
         mixed_real_dtype_testing=jnp.float64 if testing else jnp.float32,
@@ -1333,3 +234,472 @@ def make_ucisd_meas_ops(
         build_meas_ctx=lambda ham_data, trial_data: build_meas_ctx(ham_data, trial_data, cfg),
         kernels=kernels,
     )
+
+
+_UCISD_K_MEAS_CFG_ATTR = "_ucisd_k_meas_cfg"
+
+
+@tree_util.register_pytree_node_class
+@dataclass(frozen=True)
+class UcisdKMeasCtx:
+    """Dense-independent UCISD measurement intermediates."""
+
+    base: UcisdMeasCtx
+
+    def tree_flatten(self):
+        return (self.base,), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        del aux
+        (base,) = children
+        return cls(base=base)
+
+
+class UcisdKEnergyCommon(NamedTuple):
+    """Per-walker intermediates shared by all Cholesky contributions."""
+
+    green_a: jax.Array
+    green_b: jax.Array
+    greenp_a: jax.Array
+    greenp_b: jax.Array
+    overlap: jax.Array
+    m1_a: jax.Array
+    m1_b: jax.Array
+    m2_a: jax.Array
+    m2_b: jax.Array
+    z1_a: jax.Array
+    z1_b: jax.Array
+    base: jax.Array
+
+
+def get_ucisd_k_meas_cfg(meas_ops: MeasOps) -> UcisdMeasCfg | None:
+    cfg = getattr(meas_ops, _UCISD_K_MEAS_CFG_ATTR, None)
+    return cfg if isinstance(cfg, UcisdMeasCfg) else None
+
+
+def build_k_meas_ctx(
+    ham_data: HamChol,
+    trial_data: UcisdKTrial,
+    *,
+    cfg: UcisdMeasCfg = UcisdMeasCfg(memory_mode="high"),
+) -> UcisdKMeasCtx:
+    """Build full-Cholesky intermediates for combined-K UCISD estimators."""
+    return UcisdKMeasCtx(base=build_meas_ctx(ham_data, trial_data, cfg))
+
+
+def _greens_restricted(
+    walker: jax.Array,
+    trial_data: UcisdKTrial,
+    *,
+    compact_rows: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Build alpha/beta Green functions from one shared restricted walker."""
+    noa, nob = trial_data.nocc
+    wa = walker[:, :noa]
+    wb = trial_data.mo_coeff_b.T @ walker[:, :nob]
+    green_a = jnp.linalg.solve(wa[:noa].T, wa.T)
+    green_b = jnp.linalg.solve(wb[:nob].T, wb.T)
+    green_occ_a = green_a[:, noa : noa + trial_data.nvir[0]]
+    green_occ_b = green_b[:, nob : nob + trial_data.nvir[1]]
+    nrows_a = noa + trial_data.nvir[0] if compact_rows else trial_data.norb
+    nrows_b = nob + trial_data.nvir[1] if compact_rows else trial_data.norb
+    greenp_a = _greenp_from_active(green_occ_a, nrows_a)
+    greenp_b = _greenp_from_active(green_occ_b, nrows_b)
+    return green_a, green_b, greenp_a, greenp_b
+
+
+def _combined_pair_batch(
+    trial_data: UcisdKTrial,
+    matrices_a: jax.Array,
+    matrices_b: jax.Array,
+) -> tuple[jax.Array, tuple[int, ...]]:
+    if matrices_a.shape[:-2] != matrices_b.shape[:-2]:
+        raise ValueError("alpha and beta matrices must have identical leading shapes.")
+    expected_a = (trial_data.nocc[0], trial_data.nvir[0])
+    expected_b = (trial_data.nocc[1], trial_data.nvir[1])
+    if matrices_a.shape[-2:] != expected_a or matrices_b.shape[-2:] != expected_b:
+        raise ValueError(
+            f"matrix pair must end in shapes {expected_a} and {expected_b}, got "
+            f"{matrices_a.shape} and {matrices_b.shape}."
+        )
+    leading_shape = matrices_a.shape[:-2]
+    batch_size = math.prod(leading_shape)
+    a = matrices_a.reshape((batch_size, trial_data.pair_dim[0]))
+    b = matrices_b.reshape((batch_size, trial_data.pair_dim[1]))
+    return jnp.concatenate((a, b), axis=1), leading_shape
+
+
+def _k_apply_realimag(
+    trial_data: UcisdKTrial,
+    matrix_a: jax.Array,
+    matrix_b: jax.Array,
+    cfg: UcisdMeasCfg,
+) -> tuple[jax.Array, jax.Array]:
+    """Apply the spin blocks of K separately and combine after promotion."""
+    expected_a = (trial_data.nocc[0], trial_data.nvir[0])
+    expected_b = (trial_data.nocc[1], trial_data.nvir[1])
+    if matrix_a.shape != expected_a or matrix_b.shape != expected_b:
+        raise ValueError(
+            f"matrix pair must have shapes {expected_a} and {expected_b}, got "
+            f"{matrix_a.shape} and {matrix_b.shape}."
+        )
+
+    da, _ = trial_data.pair_dim
+    kernel = trial_data.k.astype(cfg.mixed_real_dtype)
+    kernel_aa = kernel[:da, :da]
+    kernel_ab = kernel[:da, da:]
+    kernel_bb = kernel[da:, da:]
+    vector_a_r = jnp.real(matrix_a).reshape(-1).astype(cfg.mixed_real_dtype)
+    vector_b_r = jnp.real(matrix_b).reshape(-1).astype(cfg.mixed_real_dtype)
+
+    applied_aa_r = jnp.einsum("pq,q->p", kernel_aa, vector_a_r, optimize="optimal")
+    applied_ab_r = jnp.einsum("pq,q->p", kernel_ab, vector_b_r, optimize="optimal")
+    applied_ba_r = jnp.einsum("pq,p->q", kernel_ab, vector_a_r, optimize="optimal")
+    applied_bb_r = jnp.einsum("pq,q->p", kernel_bb, vector_b_r, optimize="optimal")
+    applied_a_r = applied_aa_r.astype(jnp.float64) + applied_ab_r.astype(jnp.float64)
+    applied_b_r = applied_ba_r.astype(jnp.float64) + applied_bb_r.astype(jnp.float64)
+
+    is_complex = jnp.issubdtype(matrix_a.dtype, jnp.complexfloating) or jnp.issubdtype(
+        matrix_b.dtype, jnp.complexfloating
+    )
+    if not is_complex:
+        return applied_a_r.reshape(expected_a), applied_b_r.reshape(expected_b)
+
+    vector_a_i = jnp.imag(matrix_a).reshape(-1).astype(cfg.mixed_real_dtype)
+    vector_b_i = jnp.imag(matrix_b).reshape(-1).astype(cfg.mixed_real_dtype)
+    applied_aa_i = jnp.einsum("pq,q->p", kernel_aa, vector_a_i, optimize="optimal")
+    applied_ab_i = jnp.einsum("pq,q->p", kernel_ab, vector_b_i, optimize="optimal")
+    applied_ba_i = jnp.einsum("pq,p->q", kernel_ab, vector_a_i, optimize="optimal")
+    applied_bb_i = jnp.einsum("pq,q->p", kernel_bb, vector_b_i, optimize="optimal")
+    applied_a_i = applied_aa_i.astype(jnp.float64) + applied_ab_i.astype(jnp.float64)
+    applied_b_i = applied_ba_i.astype(jnp.float64) + applied_bb_i.astype(jnp.float64)
+    applied_a = applied_a_r.astype(jnp.complex128) + 1.0j * applied_a_i.astype(jnp.complex128)
+    applied_b = applied_b_r.astype(jnp.complex128) + 1.0j * applied_b_i.astype(jnp.complex128)
+
+    return applied_a.reshape(expected_a), applied_b.reshape(expected_b)
+
+
+def _k_quadratic_batched_realimag(
+    trial_data: UcisdKTrial,
+    matrices_a: jax.Array,
+    matrices_b: jax.Array,
+    cfg: UcisdMeasCfg,
+    n_mode_chunks: int = 1,
+) -> jax.Array:
+    """Evaluate the three spin-block quadratic terms with promoted reductions."""
+    del n_mode_chunks
+    vectors, leading_shape = _combined_pair_batch(trial_data, matrices_a, matrices_b)
+    da, _ = trial_data.pair_dim
+    vectors_a = vectors[:, :da]
+    vectors_b = vectors[:, da:]
+    kernel = trial_data.k.astype(cfg.mixed_real_dtype_testing)
+    kernel_aa = kernel[:da, :da]
+    kernel_ab = kernel[:da, da:]
+    kernel_bb = kernel[da:, da:]
+
+    is_complex = jnp.issubdtype(vectors.dtype, jnp.complexfloating)
+
+    def block_bilinear(
+        left: jax.Array,
+        block: jax.Array,
+        right: jax.Array,
+    ) -> jax.Array:
+        right_r = jnp.real(right).astype(cfg.mixed_real_dtype_testing)
+        applied_r = jnp.einsum("pq,sq->sp", block, right_r, optimize="optimal")
+        if not is_complex:
+            return jnp.sum(
+                left.astype(jnp.float64) * applied_r.astype(jnp.float64),
+                axis=1,
+                dtype=jnp.float64,
+            )
+
+        right_i = jnp.imag(right).astype(cfg.mixed_real_dtype_testing)
+        applied_i = jnp.einsum("pq,sq->sp", block, right_i, optimize="optimal")
+        applied = applied_r.astype(jnp.complex128)
+        applied += 1.0j * applied_i.astype(jnp.complex128)
+        return jnp.sum(
+            left.astype(jnp.complex128) * applied,
+            axis=1,
+            dtype=jnp.complex128,
+        )
+
+    result = 0.5 * block_bilinear(vectors_a, kernel_aa, vectors_a)
+    result += block_bilinear(vectors_a, kernel_ab, vectors_b)
+    result += 0.5 * block_bilinear(vectors_b, kernel_bb, vectors_b)
+    return result.reshape(leading_shape)
+
+
+def _separate_spin_chol_contract(
+    chol_a: jax.Array,
+    chol_b: jax.Array,
+    matrix_a: jax.Array,
+    matrix_b: jax.Array,
+    cfg: UcisdMeasCfg,
+) -> jax.Array:
+    """Contract each spin in its native basis before an accurate final sum.
+
+    This mirrors the mixed-precision association of the default dense UCISD
+    energy kernel: each expensive Cholesky contraction remains mixed precision,
+    while the alpha and beta outputs are promoted before addition.  In
+    particular, it avoids rotating the walker-dependent beta matrix through
+    two additional mixed-precision GEMMs.
+    """
+    contracted_a = contract_cholesky(chol_a, matrix_a, cfg)
+    contracted_b = contract_cholesky(chol_b, matrix_b, cfg)
+    return contracted_a.astype(jnp.complex128) + contracted_b.astype(jnp.complex128)
+
+
+def _force_bias_kernel_rw_rh_with_apply(
+    walker: jax.Array,
+    ham_data: HamChol,
+    meas_ctx: Any,
+    trial_data: Any,
+    apply_fn: Callable[
+        [Any, jax.Array, jax.Array, UcisdMeasCfg],
+        tuple[jax.Array, jax.Array],
+    ],
+) -> jax.Array:
+    """Combined-K UCISD force bias with a selectable kernel backend."""
+    base = meas_ctx.base
+    green_a, green_b, greenp_a, greenp_b = _greens_restricted(walker, trial_data, compact_rows=True)
+    noa, nob = trial_data.nocc
+    green_occ_a = green_a[:, noa : noa + trial_data.nvir[0]]
+    green_occ_b = green_b[:, nob : nob + trial_data.nvir[1]]
+
+    lg_a = jnp.einsum("gpj,pj->g", base.rot_chol_a, green_a, optimize="optimal")
+    lg_b = jnp.einsum("gpj,pj->g", base.rot_chol_b, green_b, optimize="optimal")
+    lg = lg_a + lg_b
+    singles = jnp.einsum("pt,pt->", trial_data.c1a, green_occ_a, optimize="optimal")
+    singles += jnp.einsum("pt,pt->", trial_data.c1b, green_occ_b, optimize="optimal")
+    m1_a = (greenp_a @ trial_data.c1a.T) @ green_a
+    m1_b = (greenp_b @ trial_data.c1b.T) @ green_b
+
+    ya, yb = apply_fn(trial_data, green_occ_a, green_occ_b, base.cfg)
+    doubles = 0.5 * jnp.einsum("pt,pt->", green_occ_a, ya, optimize="optimal")
+    doubles += 0.5 * jnp.einsum("pt,pt->", green_occ_b, yb, optimize="optimal")
+    m2_a = (greenp_a @ ya.T) @ green_a
+    m2_b = (greenp_b @ yb.T) @ green_b
+    overlap = 1.0 + singles + doubles
+
+    # Corrections have zero rows outside each spin's occupied + FNO space.
+    # Contract in the native bases using the beta Hamiltonian already in the
+    # context, avoiding both square corrections and a per-walker beta rotation.
+    correction = _separate_spin_chol_contract(
+        ham_data.chol[:, : greenp_a.shape[0], :],
+        base.chol_b[:, : greenp_b.shape[0], :],
+        m1_a + m2_a,
+        m1_b + m2_b,
+        base.cfg,
+    )
+    return (lg * overlap - correction) / overlap
+
+
+def k_force_bias_rw_rh(
+    walker: jax.Array,
+    ham_data: HamChol,
+    meas_ctx: UcisdKMeasCtx,
+    trial_data: UcisdKTrial,
+) -> jax.Array:
+    """Exact combined-K UCISD force bias for a restricted walker."""
+    return _force_bias_kernel_rw_rh_with_apply(
+        walker,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        _k_apply_realimag,
+    )
+
+
+def _ucisd_k_energy_common(
+    walker: jax.Array,
+    ham_data: HamChol,
+    meas_ctx: Any,
+    trial_data: Any,
+    apply_fn: Callable[
+        [Any, jax.Array, jax.Array, UcisdMeasCfg],
+        tuple[jax.Array, jax.Array],
+    ] = _k_apply_realimag,
+) -> UcisdKEnergyCommon:
+    """Build the walker-only energy base and reusable K intermediates."""
+    base = meas_ctx.base
+    green_a, green_b, greenp_a, greenp_b = _greens_restricted(walker, trial_data)
+    noa, nob = trial_data.nocc
+    green_occ_a = green_a[:, noa : noa + trial_data.nvir[0]]
+    green_occ_b = green_b[:, nob : nob + trial_data.nvir[1]]
+    h1_a = 0.5 * (ham_data.h1 + ham_data.h1.T)
+    h1_b = base.h1_b
+
+    hg = jnp.einsum("pj,pj->", h1_a[:noa], green_a, optimize="optimal")
+    hg += jnp.einsum("pj,pj->", h1_b[:nob], green_b, optimize="optimal")
+    singles = jnp.einsum("pt,pt->", trial_data.c1a, green_occ_a, optimize="optimal")
+    singles += jnp.einsum("pt,pt->", trial_data.c1b, green_occ_b, optimize="optimal")
+    m1_a = (greenp_a @ trial_data.c1a.T) @ green_a
+    m1_b = (greenp_b @ trial_data.c1b.T) @ green_b
+
+    ya, yb = apply_fn(trial_data, green_occ_a, green_occ_b, base.cfg)
+    doubles = 0.5 * jnp.einsum("pt,pt->", green_occ_a, ya, optimize="optimal")
+    doubles += 0.5 * jnp.einsum("pt,pt->", green_occ_b, yb, optimize="optimal")
+    m2_a = (greenp_a @ ya.T) @ green_a
+    m2_b = (greenp_b @ yb.T) @ green_b
+    overlap = 1.0 + singles + doubles
+
+    one_body = hg * overlap
+    one_body -= jnp.einsum("ij,ij->", h1_a, m1_a + m2_a, optimize="optimal")
+    one_body -= jnp.einsum("ij,ij->", h1_b, m1_b + m2_b, optimize="optimal")
+    return UcisdKEnergyCommon(
+        green_a=green_a,
+        green_b=green_b,
+        greenp_a=greenp_a,
+        greenp_b=greenp_b,
+        overlap=overlap,
+        m1_a=m1_a,
+        m1_b=m1_b,
+        m2_a=m2_a,
+        m2_b=m2_b,
+        z1_a=trial_data.c1a @ green_occ_a.T,
+        z1_b=trial_data.c1b @ green_occ_b.T,
+        base=ham_data.h0 + one_body / overlap,
+    )
+
+
+def _ucisd_k_chol_terms(
+    common: UcisdKEnergyCommon,
+    ham_data: HamChol,
+    meas_ctx: Any,
+    trial_data: Any,
+    quadratic_fn: Callable[
+        [Any, jax.Array, jax.Array, UcisdMeasCfg, int],
+        jax.Array,
+    ] = _k_quadratic_batched_realimag,
+    chol_indices: jax.Array | None = None,
+) -> jax.Array:
+    """Return one walker's normalized contribution for selected Cholesky vectors.
+
+    ``chol_indices=None`` retains the deterministic full-Cholesky path.  An
+    explicit index array gathers every alpha- and beta-basis intermediate
+    before any expensive contraction, which is required by retained-mode
+    walker--Cholesky pair sampling.
+    """
+    base = meas_ctx.base
+    cfg = base.cfg
+    green_a = common.green_a
+    green_b = common.green_b
+    if chol_indices is None:
+        chol_a = ham_data.chol
+        chol_b = base.chol_b
+        rot_chol_a = base.rot_chol_a
+        rot_chol_b = base.rot_chol_b
+        lci1_a = base.lci1_a
+        lci1_b = base.lci1_b
+    else:
+        chol_a = ham_data.chol[chol_indices]
+        chol_b = base.chol_b[chol_indices]
+        rot_chol_a = base.rot_chol_a[chol_indices]
+        rot_chol_b = base.rot_chol_b[chol_indices]
+        lci1_a = base.lci1_a[chol_indices]
+        lci1_b = base.lci1_b[chol_indices]
+
+    lg_a = jnp.einsum("gpj,pj->g", rot_chol_a, green_a, optimize="optimal")
+    lg_b = jnp.einsum("gpj,pj->g", rot_chol_b, green_b, optimize="optimal")
+    lg = lg_a + lg_b
+    q_a = jnp.einsum("gpj,qj->gpq", rot_chol_a, green_a, optimize="optimal")
+    q_b = jnp.einsum("gpj,qj->gpq", rot_chol_b, green_b, optimize="optimal")
+    e20 = 0.5 * lg * lg
+    e20 -= 0.5 * jnp.sum(q_a * jnp.swapaxes(q_a, -1, -2), axis=(-1, -2))
+    e20 -= 0.5 * jnp.sum(q_b * jnp.swapaxes(q_b, -1, -2), axis=(-1, -2))
+
+    r1 = jnp.einsum("gpq,gqr,rp->g", q_a, q_a, common.z1_a, optimize="optimal")
+    r1 += jnp.einsum("gpq,gqr,rp->g", q_b, q_b, common.z1_b, optimize="optimal")
+    lci1g_a = jnp.einsum("gip,qi->gpq", lci1_a, green_a, optimize="optimal")
+    lci1g_b = jnp.einsum("gip,qi->gpq", lci1_b, green_b, optimize="optimal")
+    r1 -= jnp.einsum("gpq,gqp->g", lci1g_a, q_a, optimize="optimal")
+    r1 -= jnp.einsum("gpq,gqp->g", lci1g_b, q_b, optimize="optimal")
+
+    lm12 = _separate_spin_chol_contract(
+        chol_a,
+        chol_b,
+        common.m1_a + common.m2_a,
+        common.m1_b + common.m2_b,
+        cfg,
+    )
+    gl_a = _energy_gl_batched_realimag(green_a, chol_a, cfg)
+    gl_b = _energy_gl_batched_realimag(green_b, chol_b, cfg)
+    rot_m2_a = jnp.einsum("gpi,ji->gpj", rot_chol_a, common.m2_a, optimize="optimal")
+    rot_m2_b = jnp.einsum("gpi,ji->gpj", rot_chol_b, common.m2_b, optimize="optimal")
+    r2 = jnp.einsum("gpi,gpi->g", gl_a, rot_m2_a, optimize="optimal")
+    r2 += jnp.einsum("gpi,gpi->g", gl_b, rot_m2_b, optimize="optimal")
+
+    x_a = jnp.einsum(
+        "gpi,it->gpt",
+        gl_a,
+        common.greenp_a.astype(cfg.mixed_complex_dtype),
+        optimize="optimal",
+    )
+    x_b = jnp.einsum(
+        "gpi,it->gpt",
+        gl_b,
+        common.greenp_b.astype(cfg.mixed_complex_dtype),
+        optimize="optimal",
+    )
+    r3 = quadratic_fn(
+        trial_data,
+        x_a,
+        x_b,
+        cfg,
+        getattr(meas_ctx, "n_mode_chunks", 1),
+    )
+    numerator = common.overlap * e20 - lm12 * lg + r1 + r2 + r3
+    return numerator / common.overlap
+
+
+def k_energy_rw_rh(
+    walker: jax.Array,
+    ham_data: HamChol,
+    meas_ctx: UcisdKMeasCtx,
+    trial_data: UcisdKTrial,
+) -> jax.Array:
+    """Exact deterministic local energy from the full combined UCISD K."""
+    if meas_ctx.base.cfg.memory_mode == "low":
+        # Use the existing bounded Cholesky contraction on K's three spin blocks.
+        noa, nob = trial_data.nocc
+        return energy_kernel_uw_rh(
+            (walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx.base, trial_data.as_spin_blocks()
+        )
+    common = _ucisd_k_energy_common(walker, ham_data, meas_ctx, trial_data)
+    chol_terms = _ucisd_k_chol_terms(common, ham_data, meas_ctx, trial_data)
+    return common.base + jnp.sum(chol_terms, dtype=jnp.complex128)
+
+
+def make_ucisd_k_meas_ops(
+    sys: System,
+    *,
+    memory_mode: str = "high",
+    mixed_precision: bool = True,
+    chol_batch_size: int = 64,
+) -> MeasOps:
+    """Build exact combined-K UCISD measurements for restricted walkers."""
+    if sys.walker_kind.lower() != "restricted":
+        raise ValueError(
+            f"UCISD K MeasOps currently supports only restricted walkers, got: {sys.walker_kind}"
+        )
+    cfg = UcisdMeasCfg(
+        memory_mode=memory_mode,
+        chol_batch_size=chol_batch_size,
+        mixed_real_dtype=jnp.float32 if mixed_precision else jnp.float64,
+        mixed_complex_dtype=jnp.complex64 if mixed_precision else jnp.complex128,
+        mixed_real_dtype_testing=jnp.float32 if mixed_precision else jnp.float64,
+        mixed_complex_dtype_testing=jnp.complex64 if mixed_precision else jnp.complex128,
+    )
+    meas_ops = MeasOps(
+        overlap=ucisd_k_overlap_r,
+        build_meas_ctx=lambda ham_data, trial_data: build_k_meas_ctx(
+            ham_data,
+            trial_data,
+            cfg=cfg,
+        ),
+        kernels={k_force_bias: k_force_bias_rw_rh, k_energy: k_energy_rw_rh},
+        observables={},
+    )
+    object.__setattr__(meas_ops, _UCISD_K_MEAS_CFG_ATTR, cfg)
+    return meas_ops

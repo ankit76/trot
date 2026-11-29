@@ -32,6 +32,7 @@ def test_ucisd_uccsd_fp():
 
     mycc = cc.UCCSD(mf)
     mycc.kernel()
+    assert mycc.t2 is not None
 
     af = AfqmcFp(mycc)
     af.n_walkers = 20

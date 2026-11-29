@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -89,7 +91,7 @@ def make_uhf_trial_ops(sys: System) -> TrialOps:
     )
 
 
-def make_uhf_trial_data(data: dict, sys: System) -> UhfTrial:
+def make_uhf_trial_data(data: Mapping[str, Any], sys: System) -> UhfTrial:
     if "mo_a" in data and "mo_b" in data:
         mo_a = jnp.asarray(data["mo_a"])
         mo_b = jnp.asarray(data["mo_b"])
