@@ -26,4 +26,4 @@ For use on GPUs with CUDA, install as:
 
 CPU calculations are only parallelized with multithreading (no MPI).
 
-This code is interfaced with pyscf for electronic integral evaluation. Examples can be found in the examples/ directory.
+Trot uses PySCF for electronic integral evaluation. See the [examples](examples/README.md) for usage instructions and example workflows.
