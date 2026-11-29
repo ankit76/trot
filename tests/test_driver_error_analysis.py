@@ -4,6 +4,18 @@ import pytest
 from trot import driver
 
 
+def test_qmc_result_preserves_original_positional_fields():
+    assert driver.QmcResult._fields[:7] == (
+        "mean_energy",
+        "stderr_energy",
+        "block_energies",
+        "block_weights",
+        "block_observables",
+        "observable_means",
+        "observable_stderrs",
+    )
+
+
 def test_gamma_is_primary_while_both_energy_errors_are_computed():
     rng = np.random.default_rng(14)
     energy = rng.normal(size=1000)

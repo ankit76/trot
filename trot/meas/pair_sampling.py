@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Callable, TypeVar, Union
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,15 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from .. import walkers as wk
 from ..ham.chol import HamChol
 from ..sharding import CholeskyLayout, replicate
+
+
+_Cfg = TypeVar("_Cfg")
+InitialSampling = Union[_Cfg, Callable[[int], _Cfg]]
+
+
+def sampling_for_hamiltonian(choice: InitialSampling[_Cfg] | None, ham: HamChol) -> _Cfg | None:
+    """Resolve a standalone role's equilibration head when the Hamiltonian is attached."""
+    return choice(int(ham.chol.shape[0])) if callable(choice) else choice
 
 
 @partial(jax.tree_util.register_dataclass,

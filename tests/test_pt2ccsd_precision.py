@@ -12,8 +12,8 @@ import pytest
 
 from trot.core.system import System
 from trot.ham.chol import HamChol
-from trot.meas.pt2ccsd import combine_first_order_energy, make_pt2ccsd_estimator_ops
-from trot.trial.pt2ccsd import Pt2ccsdTrial
+from trot.meas.ptccsd import combine_first_order_energy, make_ptccsd_estimator_ops
+from trot.trial.ptccsd import PtccsdTrial
 
 
 def _case(complex_tensors=False, complex_walkers=True, nchol=17):
@@ -36,7 +36,7 @@ def _case(complex_tensors=False, complex_walkers=True, nchol=17):
         "restricted",
     )
     raw = random((nocc, nvir, nocc, nvir), 0.025)
-    trial = Pt2ccsdTrial(
+    trial = PtccsdTrial(
         jnp.asarray(np.vstack([np.eye(nocc), random((nvir, nocc), 0.08)])),
         jnp.asarray((raw + raw.transpose(2, 3, 0, 1)) / 2),
     )
@@ -83,7 +83,7 @@ def test_mixed_components_and_connected_energy_match_full_precision(
     sys, ham, trial, walkers = _case(complex_tensors, complex_walkers, nchol)
     values = []
     for mixed in (False, True):
-        ops = make_pt2ccsd_estimator_ops(sys, mixed_precision=mixed)
+        ops = make_ptccsd_estimator_ops(sys, mixed_precision=mixed)
         ctx = ops.build_estimator_ctx(ham, trial)
         kernel = jax.jit(jax.vmap(ops.components, in_axes=(0, None, None, None)))
         values.append(np.asarray(kernel(walkers, ham, ctx, trial)))
@@ -133,7 +133,7 @@ def test_mixed_precision_flag_changes_products_but_keeps_double_precision_work()
     sys, ham, trial, walkers = _case()
     traced_dtypes = []
     for mixed in (False, True):
-        ops = make_pt2ccsd_estimator_ops(sys, mixed_precision=mixed)
+        ops = make_ptccsd_estimator_ops(sys, mixed_precision=mixed)
         ctx = ops.build_estimator_ctx(ham, trial)
         traced = jax.make_jaxpr(ops.components)(walkers[0], ham, ctx, trial)
         traced_dtypes.append(set(_dot_dtypes(traced)))
@@ -151,7 +151,7 @@ def test_half_rotation_with_general_reference_and_nonsymmetric_factors(complex_t
     occupied_change = jnp.asarray([[.1, .2, 0], [0, .1, -.2], [.03, 0, .1]])
     trial = replace(trial, mo_t=trial.mo_t.at[:trial.nocc].add(occupied_change))
     ham = replace(ham, chol=ham.chol.at[:, 0, 1].add(.07))
-    ops = make_pt2ccsd_estimator_ops(sys, mixed_precision=False)
+    ops = make_ptccsd_estimator_ops(sys, mixed_precision=False)
     ctx = ops.build_estimator_ctx(ham, trial)
     got = jax.jit(jax.vmap(ops.components, in_axes=(0, None, None, None)))(walkers, ham, ctx, trial)
     expected = np.asarray([_full_space_reference(np.asarray(w), ham, trial) for w in walkers])
@@ -161,7 +161,7 @@ def test_half_rotation_with_general_reference_and_nonsymmetric_factors(complex_t
 @pytest.mark.parametrize("mixed", [False, True])
 def test_default_batches_all_choleskies_without_orbital_space_products(mixed):
     sys, ham, trial, walkers = _case()
-    ops = make_pt2ccsd_estimator_ops(sys, mixed_precision=mixed)
+    ops = make_ptccsd_estimator_ops(sys, mixed_precision=mixed)
     ctx = ops.build_estimator_ctx(ham, trial)
     assert ctx.cfg.memory_mode == "high"
     assert ctx.rot_chol.shape == (ham.chol.shape[0], trial.nocc, trial.norb)
@@ -180,7 +180,7 @@ def test_bounded_batches_match_all_choleskies(mixed, complex_tensors, nchol, bat
     sys, ham, trial, walkers = _case(complex_tensors, True, nchol)
     results = []
     for mode in ("high", "low"):
-        ops = make_pt2ccsd_estimator_ops(
+        ops = make_ptccsd_estimator_ops(
             sys, memory_mode=mode, mixed_precision=mixed, chol_batch_size=batch_size
         )
         ctx = ops.build_estimator_ctx(ham, trial)
@@ -191,7 +191,7 @@ def test_bounded_batches_match_all_choleskies(mixed, complex_tensors, nchol, bat
 
 def test_low_memory_loop_contracts_batches_not_single_vectors():
     sys, ham, trial, walkers = _case(nchol=17)
-    ops = make_pt2ccsd_estimator_ops(sys, memory_mode="low", chol_batch_size=4)
+    ops = make_ptccsd_estimator_ops(sys, memory_mode="low", chol_batch_size=4)
     ctx = ops.build_estimator_ctx(ham, trial)
     traced = jax.make_jaxpr(ops.components)(walkers[0], ham, ctx, trial)
     scans = [eqn for eqn in traced.jaxpr.eqns if eqn.primitive.name == "scan"]
@@ -211,4 +211,4 @@ def test_low_memory_loop_contracts_batches_not_single_vectors():
 def test_invalid_cholesky_batch_size_is_rejected(size):
     sys, _, _, _ = _case()
     with pytest.raises(ValueError, match="positive integer"):
-        make_pt2ccsd_estimator_ops(sys, chol_batch_size=size)
+        make_ptccsd_estimator_ops(sys, chol_batch_size=size)

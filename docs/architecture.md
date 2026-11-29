@@ -216,8 +216,8 @@ context is used as-is. Different beta bases fall back to separate construction.
 The compiled block scanner also preserves known context-buffer sharing so
 automatic chunk selection counts each shared input only once.
 
-Dense UCISD and dense/mode PT2-UCCSD force-bias contractions, including combined-K
-and spin-block UCISD modes, cast Cholesky vectors inside batches of
+Dense and compressed UCISD guides and the factorized exponential PT-UCCSD guide
+cast Cholesky vectors for the force bias inside batches of
 `chol_batch_size` (default 64). Real and imaginary matrix parts are contracted
 separately, avoiding full FP32/complex Cholesky temporaries and full-sized
 matmul autotuning operands. This batching also applies to their shared residual
@@ -261,8 +261,7 @@ only the final partial group is zero-padded. The factories still default to
 single-vector batch. Other two-body intermediates and stored Hamiltonian
 tensors retain their existing layouts. This is compatible with walker
 chunking. UCISD's generalized-walker kernel is unchanged. Configure this via
-`make_ucisd_meas_ops` or `make_pt2uccsd_estimator_ops` (also supported by
-`make_pt2uccsd_meas_ops`); no new staging or high-level AFQMC option is needed.
+`make_ucisd_meas_ops` or `make_ptuccsd_estimator_ops`.
 
 A simulation has three stages: **staging**, **job assembly**, and
 **QMC execution**.
@@ -586,6 +585,142 @@ mean, err = afqmc.kernel()
 Key attributes: `walker_kind`, `mixed_precision`, `staged`, `job`, `e_tot`,
 `e_err`.
 
+#### Choosing the guide and energy estimator
+
+For a PySCF CCSD or UCCSD input, standard AFQMC with restricted walkers uses
+a CISD guide and a Thouless PT-CCSD energy estimator by default. The guide
+supplies the overlap and force bias. Each block measures only PT-CCSD and
+uses its block energy for the population shift. The reported PT energy
+combines the ensemble-averaged components relative to the Thouless determinant. HF inputs use their usual HF guide and energy.
+
+```python
+from trot import Afqmc, make_guide, make_estimator
+from trot.setup import setup
+from trot.staging import stage
+
+af = Afqmc(mycc)
+energy, error = af.kernel(sample_dir="pt_samples")
+
+# Paired measurements on the same walkers, with CISD controlling the shift.
+paired = Afqmc(mycc, measure_guide_energy=True)
+pt_energy, error = paired.kernel(sample_dir="paired_samples")
+cisd_energy = paired.qmc_result.guide_mean_energy
+
+# Change either role independently.
+af = Afqmc(mycc, guide="hf", estimator="cisd")
+af = Afqmc(mycc, estimator="guide")  # ordinary local energy of the selected guide
+
+# Reuse the same staged orbitals and amplitudes in several jobs.
+staged = stage(mycc, cache="cc.h5")
+hf = make_guide(staged, "hf")
+pt = make_estimator(staged, "ptccsd")
+job = setup(staged, guide=hf, estimator=pt)
+```
+
+In a PT-only run, `qmc_result.guide_energy_label` is `"Shift"` and
+`guide_mean_energy` summarizes the block energies used for population
+control. A paired run labels the independently measured CISD energy `"Guide"`.
+Initialization evaluates the guide on one walker to seed the shift.
+
+For PT-CCSD, `af.qmc_result.block_energies` and `block_weights` give the real
+projected energy and complex estimator weight of each raw production block.
+`estimator_block_keep_mask` identifies the blocks used in the final analysis.
+`mean_energy` combines their weighted component means, so averaging the
+individual block energies can give a different value.
+
+Both factories also accept a PySCF object or an archive path. They construct
+the selected role using only orbital information and trial amplitudes. A
+custom guide can be supplied as `Guide(data, trial_ops, meas_ops)` and a
+projected estimator as `Estimator(data, estimator_ops)`. For a conventional
+scalar local energy, `guide.as_estimator()` also supplies the reference
+overlap used in reweighting. Independently built roles must use the same
+orbital basis, electron counts and walker representation as the job.
+
+**CC compression and pair sampling.** With real amplitudes and restricted walkers,
+a fresh CC input builds the exact dense $K$ for the CISD guide or CISD estimator.
+RCCSD uses the spin-adapted matrix and UCCSD uses the combined alpha/beta pair
+matrix. Both are built directly from the CISD coefficients without diagonalization.
+The default PT-CCSD estimator measures connected $T_2$ deterministically. UCISD with unrestricted or generalized walkers,
+complex inputs, and low-level overrides that expect raw tensors can still use
+the spin-block kernels. The molecular production workflow uses
+a relative discarded Frobenius norm of 0.01 for each doubles tensor and tunes
+walker–Cholesky pair sampling after equilibration.
+
+With real CC amplitudes and restricted walkers, the default dense CISD and
+UCISD trials store the full K matrix. Their trial and measurement kernels live
+in `trot.trial.cisd`, `trot.trial.ucisd`, `trot.meas.cisd`, and
+`trot.meas.ucisd`. Existing `cisd_k` and `ucisd_k` imports still work.
+UCISD uses spin-block contractions for independent-spin and generalized
+walkers and for its low-memory local energy.
+
+The compressed trial and measurement modules are `cisd_modes` for restricted CC
+and `ucisd_modes` for unrestricted CC. The latter factorizes one matrix over
+the combined alpha and beta occupied–virtual pairs. Its original
+`ucisd_k_modes` imports still work for existing drivers. The dense projected
+Thouless PT estimators live in `ptccsd` and `ptuccsd`. Existing imports through
+`pt2ccsd`, `pt2uccsd`, and `ptuccsd_thouless` still work. Calculations using
+the exponential PT-UCCSD propagation guide use `ptuccsd_modes`. The
+historical fixed-HF PT-CCSD estimator and the two dense exponential-guide
+experiments are available at `archive/pt-estimators-before-cleanup`.
+
+```python
+af = Afqmc(mycc, compression=0.01)
+
+# Alternatively, prepare the modes on a CPU for a later run.
+stage(mycc, cache="cc.h5", compression=0.01)
+af = Afqmc.from_staged("cc.h5")
+energy, error = af.kernel(sample_dir="pt_samples")
+
+# Measure deterministically with precisely the same retained modes.
+af = Afqmc.from_staged("cc.h5", pair_sampling=False)
+```
+
+`setup`, `make_guide`, and `make_estimator` accept the same shortcuts.
+`pair_sampling=True` alone prepares full-rank modes on a fresh CC input.
+Use `compression=0, pair_sampling=False` for a dense deterministic reference.
+A new common tolerance replaces archived mode selections. Explicit sampling
+choices are independent, and per-role mode configurations override the common tolerance.
+Existing archives without these defaults retain their original dense behavior.
+Runtime overrides on `from_staged` apply to the current run.
+
+For a CISD guide and a PT-CCSD estimator, the default tunes only the PT sampler.
+With `measure_guide_energy=True`, both energies have their own calibrated sampler,
+and the CISD energy controls the population shift.
+HF energies and a CISD estimator reweighted against a different guide use
+deterministic measurements. Prepared role objects retain their own operations.
+The run log reports which measurements use pair sampling.
+
+**Independent mode selections.** For deterministic measurements with different
+guide and estimator tolerances, the detailed mode options are also available.
+
+```python
+from trot import CcModeConfig
+
+modes = dict(
+    guide_modes=CcModeConfig(discarded_norm_target=0.10),
+    estimator_modes=CcModeConfig(discarded_norm_target=0.03),
+)
+stage(mycc, cache="cc.h5", **modes)
+af = Afqmc.from_staged("cc.h5", **modes)
+energy, error = af.kernel(sample_dir="mode_samples")
+```
+
+New PySCF CC archives store one set of connected amplitudes in
+`trial/data`, with doubles in occupied–virtual pair order. CISD uses its
+own doubles coefficients including disconnected singles. PT-CCSD uses
+connected doubles. Untruncated CC-derived CISD archives from the previous
+format support both choices. Each family and selection has its own group
+under `trial/derived`. Preparing an additional selection from a file reads
+only trial datasets. A job with both selections cached reads the Hamiltonian
+and those two representations. Selecting `estimator="cisd"` applies
+`estimator_modes` to the CISD coefficients. Selecting `estimator="guide"`
+shares the guide and its measurement policy.
+
+Generalized-walker runs and free projection retain their established
+estimators. The existing `cisd_workflow=` argument by itself continues to
+select the CISD guide-energy workflow, including its pair sampler. It can
+also be combined with an explicit projected estimator.
+
 #### Spin-specific trial FNO spaces
 
 UCISD and PT2-UCCSD support compact, separately retained alpha and beta
@@ -618,7 +753,7 @@ and preserves them in the archive. The occupied frozen prefixes must match the
 explicit common AFQMC frozen-core count; trial-only occupied freezing is not
 implemented for unrestricted trials.
 
-Dense UCISD, combined-K and spin-block modes, and dense/mode PT2-UCCSD use
+Dense UCISD, combined-K modes, and dense/mode PT2-UCCSD use
 compact excitation dimensions. For retained counts $v_\alpha$ and $v_\beta$,
 the combined mode pair dimension is $o_\alpha v_\alpha + o_\beta v_\beta$;
 amplitudes are not padded to the full virtual space. Hamiltonians and walker
@@ -629,7 +764,7 @@ pair sampling use the same compact excitation spaces.
 
 For low-level PT2-UCCSD construction, supply the compact raw `t1a`, `t1b`,
 `t2aa`, `t2ab`, `t2bb` amplitudes and the **full** `mo_coeff_b` from the staged
-UCISD trial to `make_ptuccsd_thouless_trial_data` or
+UCISD trial to `make_ptuccsd_trial_data` or
 `make_ptuccsd_thouless_mode_trial_data` (`t2_layout="pyscf"` for PySCF arrays).
 These factories infer retained dimensions and build full-row Thouless
 reference matrices. Serialized precomputed PT modes without amplitudes must
@@ -662,8 +797,8 @@ No new CC calculation or mode decomposition is needed. This support is in
 
 #### Retained-mode CISD/UCISD trials
 
-The opt-in CISD workflow is configured as one nested object rather than a
-collection of flags on `AFQMC`. Mode compression is a host-side trial
+The existing `CisdWorkflowConfig` configures the CISD guide-energy workflow
+and its detailed sampler settings. Mode compression is a host-side trial
 preparation step; walker--Cholesky pair sampling is a runtime measurement
 policy tuned after equilibration:
 

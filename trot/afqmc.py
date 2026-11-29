@@ -20,17 +20,21 @@ from jax.sharding import Mesh
 
 from . import staging
 from .cisd_workflow import (
+    CcModeConfig,
     CisdWorkflowConfig,
+    _CcOptions,
     PreparedCisdModes,
-    cached_representation_key,
     prepare_cisd_modes,
+    _store_prepared_modes,
 )
 from .core.system import WalkerKind
 from .driver import QmcResult
 from .prop.types import QmcParams, QmcParamsBase, QmcParamsFp, QmcParamsLno
 from .runtime_provenance import print_runtime_provenance
-from .setup import Job
+from .setup import Estimator, Guide, Job
+from .setup import make_estimator as make_estimator, make_guide as make_guide
 from .setup import setup as setup_job
+from .trial.builders import _mode_options
 from .setup_fp import JobFp
 from .setup_fp import setup_fp as setup_job_fp
 
@@ -105,6 +109,21 @@ class Afqmc:
     error_method : {"gamma", "blocking"} | None, optional
         Primary energy-error estimator. Both analyses are always evaluated;
         "gamma" is reported by default.
+    guide, estimator : str or prepared role, optional
+        Standard CCSD/UCCSD uses a CISD guide and a projected PT-CCSD energy.
+        Select e.g. guide="hf", estimator="cisd", or use estimator="guide" for
+        the guide's own local energy. Both roles can also be built separately.
+    measure_guide_energy : bool, optional
+        Measure the guide energy each block and use it for the population shift.
+        Built-in projected estimators default to using their own block energy.
+    guide_modes, estimator_modes : CcModeConfig, optional
+        Independent host-side compression selections. Dense is the default.
+    compression : float, optional
+        Relative discarded doubles-norm tolerance for both eligible roles.
+        For the production CC workflow use 0.01. Zero requests dense amplitudes.
+    pair_sampling : bool, optional
+        Tune walker–Cholesky sampling for eligible energy measurements.
+        Defaults to on with positive compression and off for fresh dense inputs.
     cisd_workflow : CisdWorkflowConfig | None, optional
         Opt-in retained-mode and pair-sampled energy workflow for staged CISD
         or UCISD trials. Mode construction can be cached on a CPU node with
@@ -132,10 +151,20 @@ class Afqmc:
         n_chunks: int | None = None,
         error_method: Literal["gamma", "blocking"] | None = None,
         cisd_workflow: CisdWorkflowConfig | None = None,
+        guide: str | Guide | None = None,
+        estimator: str | Estimator | None = None,
+        measure_guide_energy: bool | None = None,
+        guide_modes: CcModeConfig | None = None,
+        estimator_modes: CcModeConfig | None = None,
+        compression: float | None = None,
+        pair_sampling: bool | None = None,
     ):
         self._obj = mf_or_cc
         self._cc: Any = None
-        if _is_cc_like(mf_or_cc):
+        if isinstance(mf_or_cc, StagedInputs):
+            self._scf = None
+            self.source_kind = mf_or_cc.trial.source_kind
+        elif _is_cc_like(mf_or_cc):
             self._cc = mf_or_cc
             self._scf = mf_or_cc._scf
             self.source_kind = "cc"
@@ -157,6 +186,13 @@ class Afqmc:
         self.walker_kind: WalkerKind | None = None  # resolved in kernel
         self.mixed_precision = True
         self.cisd_workflow = cisd_workflow
+        self.guide = guide
+        self.estimator = estimator
+        self.measure_guide_energy = measure_guide_energy
+        self.guide_modes = guide_modes
+        self.estimator_modes = estimator_modes
+        self.compression = compression
+        self.pair_sampling = pair_sampling
 
         self.params: QmcParamsBase | None = None  # resolved in kernel
         defaults = self.params_cls()
@@ -172,7 +208,7 @@ class Afqmc:
 
         self._staged: StagedInputs | None = None
         self._job: Job | None = None
-        self._job_cisd_workflow: CisdWorkflowConfig | None = None
+        self._job_settings: tuple | None = None
         self._cache_key: tuple | None = None
 
         self.e_tot: Any = None
@@ -199,8 +235,9 @@ class Afqmc:
     def _resolve_meas_cfg(self, job: Job) -> object | None:
         from .meas.cisd import get_cisd_meas_cfg
         from .meas.rhf import get_rhf_meas_cfg
+        from .meas.ucisd import get_ucisd_k_meas_cfg
 
-        for getter in (get_cisd_meas_cfg, get_rhf_meas_cfg):
+        for getter in (get_cisd_meas_cfg, get_ucisd_k_meas_cfg, get_rhf_meas_cfg):
             cfg = getter(job.meas_ops)
             if cfg is not None:
                 return cfg
@@ -232,14 +269,18 @@ class Afqmc:
         sys = job.sys
         nchol = job.ham_data.nchol
         params = job.params
-        trial = job.staged.trial
         print("\n******** AFQMC ********")
         print(f" norb            = {sys.norb}")
         print(f" nelec_up        = {sys.nelec[0]}")
         print(f" nelec_dn        = {sys.nelec[1]}")
         print(f" nchol           = {nchol}")
         print(f" source_kind     = {src}")
-        print(f" trial_kind      = {trial.kind}")
+        print(f" guide_kind      = {job.guide_kind}")
+        print(
+            f" estimator_kind  = {job.estimator.kind if job.estimator is not None else job.guide_kind}"
+        )
+        measure_guide = job.estimator is None or not job.estimator.ops.use_for_population_control
+        print(f" measure_guide_energy = {measure_guide}")
         print(f" chol_cut        = {chol_cut:g}")
         print(f" cache           = {str(self.cache) if self.cache else None}")
         print(f" walker_kind     = {sys.walker_kind}")
@@ -250,14 +291,29 @@ class Afqmc:
             print("")
         if self.cisd_workflow is not None:
             self._dump_cfg("cisd_workflow", self.cisd_workflow)
-            representation = job.staged.meta.get("trial_representation")
-            if representation is not None:
-                self._dump_cfg("trial_repr", representation)
-            print("")
+        tolerance = meta.get("cc_options", {}).get("compression")
+        if tolerance is not None and self.setup_fn is setup_job:
+            print(f" compression     = {tolerance:g}")
+        selections = self._mode_selections(job.staged)
+        for role, family, selection in (
+            ("guide", "cisd", selections["guide_modes"]),
+            ("estimator", selections["estimator"], selections["estimator_modes"]),
+        ):
+            if selection is not None:
+                key = selection.cache_key(job.staged.trial.kind, family)
+                metadata = job.staged.prepared_modes[key].metadata
+                print(
+                    f" {role}_modes = {key}  rank={metadata['mode_rank']}  "
+                    f"discarded_norm_fraction={metadata['discarded_norm_fraction']:.3e}"
+                )
+        if self.setup_fn is setup_job:
+            print(f" guide_pair_sampling = {job.meas_ops.block_energy is not None and measure_guide}")
+            if job.estimator is not None:
+                print(f" estimator_pair_sampling = {job.estimator.ops.block_components is not None}")
         self._dump_params(params)
 
-    def _key(self) -> tuple:
-        """Key for determining whether staged/job caches are still valid."""
+    def _source_key(self) -> tuple:
+        """Inputs that determine the Hamiltonian and original trial amplitudes."""
         cache_mtime = None
         if self.cache is not None and self.cache.exists():
             cache_mtime = self.cache.stat().st_mtime
@@ -268,21 +324,34 @@ class Afqmc:
             str(self.cache) if self.cache is not None else None,
             bool(self.overwrite_cache),
             cache_mtime,
-            repr(self.cisd_workflow) if self.cisd_workflow is not None else None,
         )
+
+    def _key(self) -> tuple:
+        return (
+            self._source_key(),
+            self.guide, self.estimator, self.compression, self.pair_sampling,
+            self.guide_modes or (self.cisd_workflow.modes if self.cisd_workflow else None),
+            self.estimator_modes,
+        )
+
+    def _mode_requests(self):
+        return _mode_options(
+            self.guide if self.setup_fn is setup_job else "custom",
+            self.estimator if self.setup_fn is setup_job else "guide",
+            self.guide_modes, self.estimator_modes, self.cisd_workflow,
+            self.compression, self.pair_sampling,
+        )
+
+    def _mode_selections(self, source):
+        requests = self._mode_requests()
+        policy = _CcOptions.resolve(staging._saved_cc_options(source), **requests)
+        return policy.selections(requests["guide"], requests["estimator"])
 
     def stage(self, *, force: bool = False) -> StagedInputs:
         """
         Compute or load HamInput/TrialInput.
         If cache is set and exists, loads unless overwrite_cache=True.
         """
-        if isinstance(self._obj, StagedInputs):
-            if self._staged is None or force:
-                self._staged = self._obj
-                self._cache_key = self._key()
-                self._job = None
-            return self._staged
-
         if isinstance(self.norb_frozen_core, (list, tuple, np.ndarray)):
             raise TypeError(
                 "Array-valued frozen is reserved for LNO orbital-list staging; "
@@ -293,24 +362,50 @@ class Afqmc:
         if self._staged is not None and self._cache_key == key and not force:
             return self._staged
 
-        derived_trial_key = (
-            cached_representation_key(self.cache, self.cisd_workflow)
-            if self.cache is not None and self.cache.exists()
-            else None
-        )
-        staged = stage_inputs(
-            self._obj,
-            norb_frozen_core=(
-                int(self.norb_frozen_core) if self.norb_frozen_core is not None else None
-            ),
-            chol_cut=self.chol_cut,
-            cache=self.cache,
-            overwrite=self.overwrite_cache if self.cache is not None else False,
-            verbose=self.verbose,
-            derived_trial_key=derived_trial_key,
-        )
+        selections = self._mode_requests()
+        archive = self.cache if self.cache is not None and self.cache.exists() else None
+        if (
+            self._staged is not None
+            and self._cache_key is not None
+            and key[0] == self._cache_key[0]
+            and not force
+        ):
+            source = self._staged
+            original = staging._saved_cc_options(archive or self._obj)
+            if original != source.meta.get("cc_options"):
+                # A cleared override inherits the original input's defaults.
+                meta = dict(source.meta)
+                meta.pop("cc_options", None)
+                if original is not None:
+                    meta["cc_options"] = original
+                source = dataclasses.replace(source, meta=meta)
+            staged = staging._prepare_stage_modes(
+                source,
+                **selections,
+                verbose=self.verbose,
+                persist=archive is not None and _is_cc_like(self._obj),
+            )
+        elif (self._obj is None and self.cache is not None) or (
+            self.cache is None and isinstance(self._obj, (str, Path))
+        ):
+            staged = load_staged(self.cache or self._obj, **selections)
+        elif self.cache is None and isinstance(self._obj, StagedInputs):
+            staged = staging._prepare_stage_modes(
+                self._obj, **selections, verbose=self.verbose, persist=False
+            )
+        else:
+            staged = stage_inputs(
+                self._obj,
+                norb_frozen_core=self.norb_frozen_core,
+                chol_cut=self.chol_cut,
+                cache=self.cache,
+                overwrite=self.overwrite_cache,
+                verbose=self.verbose,
+                **selections,
+            )
         self._staged = staged
-        self._cache_key = key
+        self.source_kind = staged.trial.source_kind
+        self._cache_key = self._key()
         self._job = None
         return staged
 
@@ -318,10 +413,16 @@ class Afqmc:
         """Write current staged inputs to a single file cache."""
         staged = self.stage()
         destination = Path(path).expanduser().resolve()
-        if self.cache is not None and self.cache.exists():
-            if destination != self.cache:
+        archive = self.cache or staged.source_path
+        if archive is not None and archive.exists():
+            if destination != archive:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(self.cache, destination)
+                shutil.copy2(archive, destination)
+            for prepared in staged.prepared_modes.values():
+                _store_prepared_modes(destination, prepared, overwrite=False)
+            defaults = staged.meta.get("cc_options")
+            if defaults is not None and defaults != staging._saved_cc_options(destination):
+                staging._write_cc_options(destination, defaults)
             return
         dump_staged(staged, destination)
 
@@ -340,10 +441,12 @@ class Afqmc:
         :meth:`from_staged` call loads only the selected derived representation.
         """
 
-        if self.cisd_workflow is None:
-            raise ValueError(
-                "prepare_cisd_trial_cache requires cisd_workflow to be configured."
-            )
+        source = self._staged or self._obj
+        if self._staged is None and self.cache is not None and self.cache.exists():
+            source = self.cache
+        modes = self._mode_selections(source)["guide_modes"]
+        if modes is None:
+            raise ValueError("prepare_cisd_trial_cache requires a CISD guide mode selection.")
         cache_path = (
             Path(path).expanduser().resolve()
             if path is not None
@@ -357,7 +460,7 @@ class Afqmc:
         if cache_path.exists():
             prepared = prepare_cisd_modes(
                 cache_path,
-                self.cisd_workflow.modes,
+                modes,
                 overwrite=overwrite,
                 verbose=self.verbose,
             )
@@ -365,16 +468,16 @@ class Afqmc:
             staged = self.stage()
             prepared = prepare_cisd_modes(
                 staged,
-                self.cisd_workflow.modes,
+                modes,
                 cache=cache_path,
                 overwrite=overwrite,
                 verbose=self.verbose,
             )
 
-        if self.cache is not None and cache_path == self.cache:
-            self._staged = load_staged(
-                cache_path,
-                derived_trial_key=prepared.cache_key,
+        if self.cache == cache_path and self._staged is not None:
+            self._staged = dataclasses.replace(
+                self._staged,
+                prepared_modes={**self._staged.prepared_modes, prepared.cache_key: prepared},
             )
             self._cache_key = self._key()
             self._job = None
@@ -435,15 +538,29 @@ class Afqmc:
         """
         Assemble a runnable Job from current settings and staged inputs.
         """
+        staged = self.stage()
+        settings = (
+            self.guide,
+            self.estimator,
+            self.measure_guide_energy,
+            self.guide_modes,
+            self.estimator_modes,
+            self.cisd_workflow,
+            self.compression,
+            self.pair_sampling,
+            self.walker_kind,
+            self.mixed_precision,
+        )
+        overrides = (trial_data, trial_ops, meas_ops, prop_ops, block_fn, prop_kwargs)
         if (
             self._job is not None
             and not force
-            and self._job_cisd_workflow == self.cisd_workflow
+            and self._job_settings == settings
+            and all(value is None for value in overrides)
             and (mesh is None or self._job.mesh is mesh)
         ):
             return self._job
 
-        staged = self.stage()
         qmc_params = self._make_params()
         self.params = qmc_params
 
@@ -452,6 +569,17 @@ class Afqmc:
             if self.setup_fn is not setup_job:
                 raise ValueError("cisd_workflow is currently supported only by standard AFQMC.")
             setup_kwargs["cisd_workflow"] = self.cisd_workflow
+
+        if self.setup_fn is setup_job:
+            setup_kwargs.update(
+                guide=self.guide,
+                estimator=self.estimator,
+                measure_guide_energy=self.measure_guide_energy,
+                guide_modes=self.guide_modes,
+                estimator_modes=self.estimator_modes,
+                compression=self.compression,
+                pair_sampling=self.pair_sampling,
+            )
 
         job = self.setup_fn(
             staged,
@@ -468,7 +596,7 @@ class Afqmc:
             **setup_kwargs,
         )
         self._job = job
-        self._job_cisd_workflow = self.cisd_workflow
+        self._job_settings = settings
         return job
 
     def _coerce_result(self, value: Any) -> Any:
@@ -492,6 +620,7 @@ class Afqmc:
         e_tot = float(qmc_result.mean_energy)
         e_err = float(qmc_result.stderr_energy)
 
+        self.e_tot, self.e_err = e_tot, e_err
         self.qmc_result = qmc_result
 
         return e_tot, e_err
@@ -501,9 +630,16 @@ class Afqmc:
     @classmethod
     def _from_staged_common(cls, path: Union[str, Path], **kwargs: Any):
         cache_path = Path(path).expanduser().resolve()
-        workflow = kwargs.get("cisd_workflow")
-        derived_trial_key = cached_representation_key(cache_path, workflow)
-        staged = load_staged(cache_path, derived_trial_key=derived_trial_key)
+        selections = _mode_options(
+            kwargs.get("guide") if cls.setup_fn is setup_job else "custom",
+            kwargs.get("estimator") if cls.setup_fn is setup_job else "guide",
+            kwargs.get("guide_modes"),
+            kwargs.get("estimator_modes"),
+            kwargs.get("cisd_workflow"),
+            kwargs.get("compression"),
+            kwargs.get("pair_sampling"),
+        )
+        staged = load_staged(cache_path, **selections)
         meta = staged.meta
 
         af = cls(
@@ -531,6 +667,13 @@ class Afqmc:
         n_chunks: int = 1,
         error_method: Literal["gamma", "blocking"] | None = None,
         cisd_workflow: CisdWorkflowConfig | None = None,
+        guide: str | Guide | None = None,
+        estimator: str | Estimator | None = None,
+        measure_guide_energy: bool | None = None,
+        guide_modes: CcModeConfig | None = None,
+        estimator_modes: CcModeConfig | None = None,
+        compression: float | None = None,
+        pair_sampling: bool | None = None,
     ) -> Afqmc:
         """
         Returns a new AFQMC object from a previously staged calculations
@@ -552,6 +695,13 @@ class Afqmc:
             n_chunks=n_chunks,
             error_method=error_method,
             cisd_workflow=cisd_workflow,
+            guide=guide,
+            estimator=estimator,
+            measure_guide_energy=measure_guide_energy,
+            guide_modes=guide_modes,
+            estimator_modes=estimator_modes,
+            compression=compression,
+            pair_sampling=pair_sampling,
         )
 
 

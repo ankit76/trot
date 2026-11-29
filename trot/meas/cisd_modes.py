@@ -32,8 +32,15 @@ from ..ham.chol import HamChol
 from ..sharding import cholesky_model_mesh
 from ..trial.cisd_modes import CisdModeTrial, mode_apply, mode_quadratic
 from ..trial.cisd_modes import overlap_r as cisd_mode_overlap_r
-from .cisd import CisdMeasCfg, _energy_gl_batched_realimag, _force_bias_chol_contract_high_realimag
+from .cisd import (
+    CisdMeasCfg,
+    _active_green_blocks,
+    _energy_gl_batched_realimag,
+    _force_bias_chol_contract_high_realimag,
+    _greens_restricted,
+)
 from .pair_sampling import (
+    InitialSampling, sampling_for_hamiltonian,
     ModelPairSamplingData, local_cholesky_head, local_cholesky_tail,
     local_common_and_head, local_pair_mesh, local_pair_tail,
 )
@@ -41,29 +48,6 @@ from .pair_sampling import (
 _CISD_MODE_MEAS_CFG_ATTR = "_cisd_mode_meas_cfg"
 _CISD_SETUP_CHOL_BATCH_SIZE = 256
 _CISD_INITIAL_ENERGY_CHOL_BATCH_SIZE = 256
-
-
-def _greens_restricted(walker: jax.Array, nocc: int) -> jax.Array:
-    wocc = walker[:nocc, :]
-    return jnp.linalg.solve(wocc.T, walker.T)
-
-
-def _active_green_blocks(
-    green: jax.Array,
-    trial_data: CisdModeTrial,
-    *,
-    compact_rows: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    green_act = green[trial_data.occ_act_slice, :]
-    green_occ = green[trial_data.occ_act_slice, trial_data.vir_act_slice]
-
-    nrows = trial_data.vir_act_slice.stop if compact_rows else trial_data.norb
-    greenp = jnp.zeros((nrows, trial_data.nvir), dtype=green.dtype)
-    greenp = greenp.at[: trial_data.nocc_full, :].set(green[:, trial_data.vir_act_slice])
-    greenp = greenp.at[trial_data.vir_act_slice, :].set(
-        -jnp.eye(trial_data.nvir, dtype=green.dtype)
-    )
-    return green_act, green_occ, greenp
 
 
 @tree_util.register_pytree_node_class
@@ -1863,7 +1847,7 @@ def make_cisd_mode_meas_ops(
     *,
     mixed_precision: bool = True,
     n_mode_chunks: int = 1,
-    energy_sampling: CisdModePairSamplingCfg | None = None,
+    energy_sampling: InitialSampling[CisdModePairSamplingCfg] | None = None,
     energy_tuning: CisdModePairTuningCfg | None = None,
 ) -> MeasOps:
     """Build retained-mode CISD measurements.
@@ -1888,7 +1872,7 @@ def make_cisd_mode_meas_ops(
         )
     if n_mode_chunks <= 0:
         raise ValueError("n_mode_chunks must be positive.")
-    if energy_tuning is not None and energy_sampling is not None and energy_sampling.sample_local_walkers:
+    if energy_tuning is not None and getattr(energy_sampling, "sample_local_walkers", False):
         raise ValueError("Local walker sampling currently requires frozen settings (energy_tuning=None).")
     if energy_tuning is not None and energy_sampling is None:
         raise ValueError("energy_tuning requires an equilibration energy_sampling config.")
@@ -1912,7 +1896,7 @@ def make_cisd_mode_meas_ops(
             trial_data,
             cfg=cfg,
             n_mode_chunks=n_mode_chunks,
-            energy_sampling=energy_sampling,
+            energy_sampling=sampling_for_hamiltonian(energy_sampling, ham_data),
         ),
         kernels={
             k_force_bias: force_bias_kernel_rw_rh,

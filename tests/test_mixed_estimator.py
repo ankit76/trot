@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
+import re
 
 from trot import config
 
@@ -62,7 +63,8 @@ def _get_rdm1(trial_data):
 
 def _step(state, **kwargs):
     del kwargs
-    return state
+    # Count propagation steps so settling can be checked from the returned state.
+    return state._replace(node_encounters=state.node_encounters + 1)
 
 
 def _identity_sr(walkers, weights, zeta, walker_kind):
@@ -76,7 +78,7 @@ def _outlier_mixed_block(state, **kwargs):
     components = jnp.where(
         block_index == 12,
         jnp.asarray([1000.0, 2.0]),
-        jnp.asarray([1.0, 2.0]),
+        jnp.asarray([1.0 + 0.001 * (block_index - 12), 2.0]),
     )
     state = state._replace(node_encounters=block_index + 1)
     return state, BlockObs(
@@ -157,6 +159,20 @@ def _make_case(
         guide_meas_ops,
         guide_prop_ops,
         estimator_ops,
+    )
+
+
+def _driver_inputs(*, mixed_block_fn=None, **case_options):
+    sys, params, ham, state, guide_ops, guide_meas_ops, guide_prop_ops, estimator_ops = (
+        _make_case(**case_options)
+    )
+    zero = jnp.asarray(0.0)
+    return dict(
+        sys=sys, params=params, ham_data=ham, state=state,
+        guide_data=zero, guide_ops=guide_ops, guide_meas_ops=guide_meas_ops,
+        guide_prop_ops=guide_prop_ops, guide_meas_ctx=zero, guide_prop_ctx=zero,
+        estimator_data=zero, estimator_ops=estimator_ops, estimator_ctx=zero,
+        mixed_block_fn=mixed_block_fn or partial(block_mixed_estimator, sr_fn=_identity_sr),
     )
 
 
@@ -394,35 +410,12 @@ def test_component_estimator_outlier_mask_matches_historical_zeta_rule():
 
 def test_generic_mixed_estimator_driver_returns_named_components(capsys, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (
-        sys,
-        params,
-        ham_data,
-        state,
-        guide_ops,
-        guide_meas_ops,
-        guide_prop_ops,
-        estimator_ops,
-    ) = _make_case(n_eql_blocks=10)
-    result = run_mixed_estimator_qmc(
-        sys=sys,
-        params=params,
-        ham_data=ham_data,
-        guide_data=jnp.asarray(0.0),
-        guide_ops=guide_ops,
-        guide_prop_ops=guide_prop_ops,
-        guide_meas_ops=guide_meas_ops,
-        estimator_data=jnp.asarray(0.0),
-        estimator_ops=estimator_ops,
-        mixed_block_fn=partial(block_mixed_estimator, sr_fn=_identity_sr),
-        state=state,
-        guide_meas_ctx=jnp.asarray(0.0),
-        guide_prop_ctx=jnp.asarray(0.0),
-        estimator_ctx=jnp.asarray(0.0),
-    )
+    inputs = _driver_inputs(n_eql_blocks=10)
+    result = run_mixed_estimator_qmc(**inputs)
+    params = inputs["params"]
 
     expected_components = np.asarray([128.0 / 11.0, 35.0 / 11.0])
-    expected_energy = _combine(ham_data.h0, expected_components)
+    expected_energy = _combine(inputs["ham_data"].h0, expected_components)
     assert result.estimator_component_names == ("left", "right")
     assert result.guide_block_energies.shape == (params.n_blocks,)
     assert result.estimator_block_components.shape == (params.n_blocks, 2)
@@ -433,51 +426,23 @@ def test_generic_mixed_estimator_driver_returns_named_components(capsys, tmp_pat
     np.testing.assert_allclose(result.estimator_mean_components, expected_components)
     np.testing.assert_allclose(result.estimator_mean_energy, expected_energy)
     output = capsys.readouterr().out
-    assert "Mixed-estimator equilibration:" in output
-    assert "Guide_E_blk" in output
-    assert "Estimator_E_blk" in output
-    assert "[eql    0/10]" in output
-    assert "5.5000000000" in output
-    assert "40.5000000000" in output
-    assert "[eql    2/10]" in output
-    assert "[eql   10/10]" in output
-    assert "Mixed-estimator sampling:" in output
-    assert "Guide_E_avg" in output
-    assert "Estimator_E_avg" in output
-    assert "[blk    2/25]" in output
-    assert "[blk   25/25]" in output
-    assert "Raw production samples:" not in output
+    columns = {"Guide_E_avg", "Guide_E_err", "Estimator_E_avg", "Estimator_E_err"}
+    assert columns <= set(output.split())
+    reports = re.findall(r"^\[blk\s+(\d+)/\d+\]", output, re.MULTILINE)
+    assert len(reports) > 1 and int(reports[-1]) == params.n_blocks
     assert not list(tmp_path.iterdir())
 
 
-def test_generic_mixed_estimator_driver_cleans_outlier_and_preserves_raw_blocks(capsys, tmp_path):
-    (
-        sys,
-        params,
-        ham_data,
-        state,
-        guide_ops,
-        guide_meas_ops,
-        guide_prop_ops,
-        estimator_ops,
-    ) = _make_case(n_blocks=25, n_eql_blocks=0)
-    result = run_mixed_estimator_qmc(
-        sys=sys,
-        params=params,
-        ham_data=ham_data,
-        guide_data=jnp.asarray(0.0),
-        guide_ops=guide_ops,
-        guide_prop_ops=guide_prop_ops,
-        guide_meas_ops=guide_meas_ops,
-        estimator_data=jnp.asarray(0.0),
-        estimator_ops=estimator_ops,
-        mixed_block_fn=_outlier_mixed_block,
-        sample_dir=tmp_path,
-        state=state,
-        guide_meas_ctx=jnp.asarray(0.0),
-        guide_prop_ctx=jnp.asarray(0.0),
-        estimator_ctx=jnp.asarray(0.0),
+@pytest.mark.parametrize("error_method", ["gamma", "blocking"])
+def test_mixed_estimator_cleans_outlier_and_preserves_raw_blocks(tmp_path, error_method):
+    inputs = _driver_inputs(
+        n_eql_blocks=0, error_method=error_method, mixed_block_fn=_outlier_mixed_block
     )
+    result = run_mixed_estimator_qmc(**inputs, sample_dir=tmp_path)
+    analysis = result.estimator_analysis
+    assert analysis["error_method"] == error_method
+    assert result.estimator_stderr_energy == analysis[f"stderr_{error_method}"]
+    assert not np.isclose(analysis["stderr_gamma"], analysis["stderr_blocking"])
 
     assert result.estimator_block_components.shape == (25, 2)
     np.testing.assert_allclose(result.estimator_block_components[12], [1000.0, 2.0])
@@ -486,10 +451,9 @@ def test_generic_mixed_estimator_driver_cleans_outlier_and_preserves_raw_blocks(
     assert not result.estimator_block_keep_mask[12]
     np.testing.assert_allclose(result.estimator_mean_components, [1.0, 2.0])
     np.testing.assert_allclose(result.estimator_mean_energy, 2.5)
-    assert result.estimator_analysis["n_raw_blocks"] == 25
-    assert result.estimator_analysis["n_retained_blocks"] == 24
-    assert result.estimator_analysis["n_rejected_blocks"] == 1
-    assert "rejected 1/25 projected-estimator blocks" in capsys.readouterr().out
+    assert analysis["n_raw_blocks"] == 25
+    assert analysis["n_retained_blocks"] == 24
+    assert analysis["n_rejected_blocks"] == 1
 
     files = list(tmp_path.glob("samples_*.npz"))
     assert len(files) == 1
@@ -508,8 +472,7 @@ def test_generic_mixed_estimator_driver_cleans_outlier_and_preserves_raw_blocks(
 
 
 def test_mixed_estimator_interruption_leaves_last_reported_raw_samples(tmp_path, monkeypatch):
-    (sys, params, ham_data, state, guide_ops, guide_meas_ops,
-     guide_prop_ops, estimator_ops) = _make_case(n_blocks=25, n_eql_blocks=0)
+    inputs = _driver_inputs(n_eql_blocks=0, mixed_block_fn=_outlier_mixed_block)
     analyze = driver._analyze_component_estimator_errors
 
     def interrupt_after_saved_outlier(h0, weights, components, combine_energy, **kwargs):
@@ -521,16 +484,7 @@ def test_mixed_estimator_interruption_leaves_last_reported_raw_samples(tmp_path,
     # Saving must be explicitly enabled in the input, with a chosen directory.
     monkeypatch.chdir(tmp_path)
     with pytest.raises(RuntimeError, match="simulated interruption"):
-        run_mixed_estimator_qmc(
-            sys=sys, params=params, ham_data=ham_data,
-            guide_data=jnp.asarray(0.0), guide_ops=guide_ops,
-            guide_prop_ops=guide_prop_ops, guide_meas_ops=guide_meas_ops,
-            estimator_data=jnp.asarray(0.0), estimator_ops=estimator_ops,
-            mixed_block_fn=_outlier_mixed_block, state=state,
-            guide_meas_ctx=jnp.asarray(0.0), guide_prop_ctx=jnp.asarray(0.0),
-            estimator_ctx=jnp.asarray(0.0),
-            sample_dir=tmp_path / "samples",
-        )
+        run_mixed_estimator_qmc(**inputs, sample_dir=tmp_path / "samples")
 
     files = list((tmp_path / "samples").glob("samples_*.npz"))
     assert len(files) == 1
@@ -545,53 +499,10 @@ def test_mixed_estimator_interruption_leaves_last_reported_raw_samples(tmp_path,
         np.testing.assert_array_equal(saved["diagnostic_estimator_test_diagnostic"], np.arange(14))
 
 
-def test_generic_mixed_estimator_driver_uses_gamma_error_when_selected(capsys):
-    (
-        sys,
-        params,
-        ham_data,
-        state,
-        guide_ops,
-        guide_meas_ops,
-        guide_prop_ops,
-        estimator_ops,
-    ) = _make_case(n_blocks=25, n_eql_blocks=0, error_method="gamma")
-    result = run_mixed_estimator_qmc(
-        sys=sys,
-        params=params,
-        ham_data=ham_data,
-        guide_data=jnp.asarray(0.0),
-        guide_ops=guide_ops,
-        guide_prop_ops=guide_prop_ops,
-        guide_meas_ops=guide_meas_ops,
-        estimator_data=jnp.asarray(0.0),
-        estimator_ops=estimator_ops,
-        mixed_block_fn=_outlier_mixed_block,
-        state=state,
-        guide_meas_ctx=jnp.asarray(0.0),
-        guide_prop_ctx=jnp.asarray(0.0),
-        estimator_ctx=jnp.asarray(0.0),
-    )
-
-    assert result.estimator_analysis["error_method"] == "gamma"
-    assert result.estimator_stderr_energy == result.estimator_analysis["stderr_gamma"]
-    assert result.estimator_analysis["stderr_blocking"] is not None
-    output = capsys.readouterr().out
-    assert "Gamma SE [primary]" in output
-    assert "Reported method         = gamma" in output
-
-
-def test_mixed_estimator_retuning_advance_uses_guide_scalar_contract(capsys):
-    (
-        sys,
-        params,
-        ham_data,
-        state,
-        guide_ops,
-        guide_meas_ops,
-        guide_prop_ops,
-        estimator_ops,
-    ) = _make_case()
+def test_mixed_estimator_retuning_advance_uses_guide_scalar_contract():
+    inputs = _driver_inputs()
+    params = inputs["params"]
+    guide_meas_ops = inputs["guide_meas_ops"]
     retune_calls = []
 
     def retune(
@@ -625,48 +536,24 @@ def test_mixed_estimator_retuning_advance_uses_guide_scalar_contract(capsys):
             settling_blocks=2,
         )
 
-    guide_meas_ops = MeasOps(
+    inputs["guide_meas_ops"] = MeasOps(
         overlap=guide_meas_ops.overlap,
         kernels=guide_meas_ops.kernels,
         retune_block_energy=retune,
     )
-    run_mixed_estimator_qmc(
-        sys=sys,
-        params=params,
-        ham_data=ham_data,
-        guide_data=jnp.asarray(0.0),
-        guide_ops=guide_ops,
-        guide_prop_ops=guide_prop_ops,
-        guide_meas_ops=guide_meas_ops,
-        estimator_data=jnp.asarray(0.0),
-        estimator_ops=estimator_ops,
-        mixed_block_fn=partial(block_mixed_estimator, sr_fn=_identity_sr),
-        state=state,
-        guide_meas_ctx=jnp.asarray(0.0),
-        guide_prop_ctx=jnp.asarray(0.0),
-        estimator_ctx=jnp.asarray(0.0),
-    )
+    result = run_mixed_estimator_qmc(**inputs)
 
     assert len(retune_calls) == 1
     np.testing.assert_allclose(retune_calls[0][0], 5.75)
     np.testing.assert_allclose(retune_calls[0][1], 4.0)
-    output = capsys.readouterr().out
-    assert "Post-tuning settling: 2 blocks" in output
-    assert "[settle    1/2]" in output
-    assert "[settle    2/2]" in output
+    # Equilibration, one calibration block, 2 settling, then production.
+    assert result.final_state.node_encounters == params.n_eql_blocks + 1 + 2 + params.n_blocks
 
 
-def test_mixed_estimator_component_retuning_rebuilds_with_new_context(capsys):
-    (
-        sys,
-        params,
-        ham_data,
-        state,
-        guide_ops,
-        guide_meas_ops,
-        guide_prop_ops,
-        estimator_ops,
-    ) = _make_case(n_blocks=10, n_eql_blocks=2)
+def test_mixed_estimator_component_retuning_rebuilds_with_new_context():
+    inputs = _driver_inputs(n_blocks=10, n_eql_blocks=2)
+    params = inputs["params"]
+    estimator_ops = inputs["estimator_ops"]
     retune_calls = []
 
     def block_components(
@@ -733,7 +620,7 @@ def test_mixed_estimator_component_retuning_rebuilds_with_new_context(capsys):
             settling_blocks=1,
         )
 
-    population_ops = EstimatorOps(
+    inputs["estimator_ops"] = EstimatorOps(
         reference_overlap=estimator_ops.reference_overlap,
         components=estimator_ops.components,
         combine_energy=estimator_ops.combine_energy,
@@ -742,22 +629,7 @@ def test_mixed_estimator_component_retuning_rebuilds_with_new_context(capsys):
         block_components=block_components,
         retune_block_components=retune_components,
     )
-    result = run_mixed_estimator_qmc(
-        sys=sys,
-        params=params,
-        ham_data=ham_data,
-        guide_data=jnp.asarray(0.0),
-        guide_ops=guide_ops,
-        guide_prop_ops=guide_prop_ops,
-        guide_meas_ops=guide_meas_ops,
-        estimator_data=jnp.asarray(0.0),
-        estimator_ops=population_ops,
-        mixed_block_fn=partial(block_mixed_estimator, sr_fn=_identity_sr),
-        state=state,
-        guide_meas_ctx=jnp.asarray(0.0),
-        guide_prop_ctx=jnp.asarray(0.0),
-        estimator_ctx=jnp.asarray(0.0),
-    )
+    result = run_mixed_estimator_qmc(**inputs)
 
     expected_components = np.asarray([128.0 / 11.0, 35.0 / 11.0]) + 2.0
     assert len(retune_calls) == 1
@@ -765,7 +637,5 @@ def test_mixed_estimator_component_retuning_rebuilds_with_new_context(capsys):
     assert retune_calls[0][1].shape == (params.n_eql_blocks,)
     assert retune_calls[0][2] == 0.0
     np.testing.assert_allclose(result.estimator_mean_components, expected_components)
-    output = capsys.readouterr().out
-    assert "Retuning projected-estimator component sampling" in output
-    assert "Post-estimator-tuning settling: 1 blocks" in output
-    assert "[estimator settle    1/1]" in output
+    # Equilibration, one calibration block, 1 settling, then production.
+    assert result.final_state.node_encounters == params.n_eql_blocks + 1 + 1 + params.n_blocks

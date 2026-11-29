@@ -9,14 +9,14 @@ from pyscf import cc, gto, scf
 
 from trot.driver import run_mixed_qmc
 from trot.ham.chol import HamChol
-from trot.meas.pt2ccsd import Pt2ccsdMeasCfg, build_meas_ctx, make_pt2ccsd_meas_ops
+from trot.meas.ptccsd import PtccsdMeasCfg, build_meas_ctx, make_ptccsd_meas_ops
 from trot.meas.rhf import make_rhf_meas_ops
 from trot.prop.afqmc import make_prop_ops
 from trot.prop.blocks import block_mixed
 from trot.prop.types import QmcParams
 from trot.staging import StagedMfOrCc, _stage_pt2ccsd_input, stage
 from trot.core.system import System
-from trot.trial.pt2ccsd import Pt2ccsdTrial
+from trot.trial.ptccsd import PtccsdTrial
 from trot.trial.rhf import RhfTrial, make_rhf_trial_ops
 
 # ---------------------------------------------------------------------------
@@ -68,20 +68,20 @@ def h8_system():
     # Trial wavefunction (PT2-CCSD)
     trial_obj = StagedMfOrCc(mycc, frozen=None)
     staged_trial = _stage_pt2ccsd_input(trial_obj)
-    trial_data = Pt2ccsdTrial(
+    trial_data = PtccsdTrial(
         mo_t=jnp.array(staged_trial.data["mo_t"]),
         t2=jnp.array(staged_trial.data["t2"]),
     )
 
     # Measurement context (built once; seed-independent)
-    trial_cfg = Pt2ccsdMeasCfg(memory_mode="low")
+    trial_cfg = PtccsdMeasCfg(memory_mode="low")
     trial_meas_ctx = build_meas_ctx(ham_data, trial_data, trial_cfg)
 
     # Operator factories
     guide_ops = make_rhf_trial_ops(sys)
     guide_meas_ops = make_rhf_meas_ops(sys)
     guide_prop_ops = make_prop_ops(ham_data.basis, sys.walker_kind)
-    trial_meas_ops = make_pt2ccsd_meas_ops(sys, mixed_precision=False)
+    trial_meas_ops = make_ptccsd_meas_ops(sys, mixed_precision=False)
 
     return dict(
         mycc=mycc,

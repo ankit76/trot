@@ -16,7 +16,7 @@ from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 from trot.core.ops import d_energy_sampling_noise
 from trot.core.system import System
 from trot.ham.chol import HamChol
-from trot.meas import cisd_modes as cm, ucisd_k_modes as um
+from trot.meas import cisd_modes as cm, ucisd_modes as um
 from trot.meas.pair_sampling import _sample_indices, local_pair_mesh, local_pair_tail
 from trot.sharding import replicate, shard_first_axis
 
@@ -115,12 +115,12 @@ def molecular_inputs(kind, *, mixed=False, head=3):
         sys = System(trial.norb, (trial.nocc_full,)*2, "restricted")
         make_ops = cm.make_cisd_mode_meas_ops
     else:
-        from tests.test_ucisd_k_modes import _make_trials
+        from tests.test_ucisd_modes import _make_trials
         _, trial, _ = _make_trials(norb=5, noa=2, nob=1, rank=5,
                                   mode_dtype=jnp.float32 if mixed else jnp.float64)
-        module, cfg_type = um, um.UcisdKModePairSamplingCfg
+        module, cfg_type = um, um.UcisdModePairSamplingCfg
         sys = System(trial.norb, trial.nocc, "restricted")
-        make_ops = um.make_ucisd_k_mode_meas_ops
+        make_ops = um.make_ucisd_mode_meas_ops
     rng = np.random.default_rng(418)
     n = trial.norb
     chol = .01 * rng.normal(size=(7, n, n))
@@ -147,7 +147,7 @@ def molecular_reference(kind, ham, trial, ctx, walkers, weights, threshold):
     else:
         common = jax.vmap(lambda wi: um._ucisd_k_energy_common(
             wi, ham, ctx, trial, um._k_mode_apply_realimag))(w)
-        terms = um._ucisd_k_mode_chol_terms_for_walkers(
+        terms = um._ucisd_mode_chol_terms_for_walkers(
             common, ham, ctx, trial, chol_indices=jnp.arange(7))
     terms = np.real(terms)
     head_terms = terms[:, np.asarray(ctx.chol_head_indices)]
@@ -302,12 +302,12 @@ def test_local_sampling_rejects_global_variance_retuning(kind):
         tuning = module.CisdModePairTuningCfg()
     else:
         sys = System(trial.norb, trial.nocc, "restricted")
-        make = module.make_ucisd_k_mode_meas_ops
-        tuning = module.UcisdKModePairTuningCfg()
+        make = module.make_ucisd_mode_meas_ops
+        tuning = module.UcisdModePairTuningCfg()
     with pytest.raises(ValueError, match="frozen settings"):
         make(sys, energy_sampling=ctx.energy_sampling, energy_tuning=tuning)
     retune = (cm.retune_cisd_mode_pair_sampling if kind == "cisd"
-              else um.retune_ucisd_k_mode_pair_sampling)
+              else um.retune_ucisd_mode_pair_sampling)
     with pytest.raises(ValueError, match="frozen settings"):
         retune(None, None, None, None, ham, ctx, trial,
                advance_blocks=None, tuning_cfg=tuning)

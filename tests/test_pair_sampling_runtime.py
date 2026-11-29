@@ -16,11 +16,11 @@ from jax.sharding import AxisType, Mesh
 from trot import driver
 from trot.core.ops import BlockEnergyRetuneResult, BlockComponentRetuneResult
 from trot.ham.chol import HamChol
-from trot.meas import cisd_modes as cm, ucisd_k_modes as um
+from trot.meas import cisd_modes as cm, ucisd_modes as um
 from trot.meas import ptccsd_modes as rm, ptuccsd_modes as pm
 from trot.meas.cisd import CisdMeasCfg
 from trot.meas.ucisd import UcisdMeasCtx, UcisdMeasCfg
-from trot.meas.ptuccsd_thouless import PtuccsdThoulessMeasCtx, PtuccsdThoulessMeasCfg
+from trot.meas.ptuccsd import PtuccsdMeasCtx, PtuccsdMeasCfg
 from trot.pair_sampling_runtime import prepare_local_cholesky_sampling
 from trot.prop.chol_afqmc_ops import CholAfqmcCtx
 from trot.prop.types import QmcParams, PropState
@@ -80,7 +80,7 @@ def synthetic_runtime(kind="cisd", model=4, n_data=1):
         cls, sampling_cls = cm.CisdModeMeasCtx, cm.CisdModePairSamplingCfg
         kwargs = dict(rot_chol=rows(2), lci1=rows(3), cfg=CisdMeasCfg(), setup_mesh=mesh)
     elif kind == "ucc":
-        cls, sampling_cls = um.UcisdKModeMeasCtx, um.UcisdKModePairSamplingCfg
+        cls, sampling_cls = um.UcisdModeMeasCtx, um.UcisdModePairSamplingCfg
         base = UcisdMeasCtx(h1, rows(2), h1, h1, rows(3), rows(4),
             rows(3).reshape(12, 4), rows(4).reshape(12, 4), rows(5), rows(6), UcisdMeasCfg())
         kwargs = dict(base=base)
@@ -89,7 +89,7 @@ def synthetic_runtime(kind="cisd", model=4, n_data=1):
         kwargs = dict(rot_chol=rows(2), cfg=rm.PtccsdModeMeasCfg())
     else:
         cls, sampling_cls = pm.PtuccsdModeMeasCtx, pm.PtuccsdModePairSamplingCfg
-        kwargs = dict(base=PtuccsdThoulessMeasCtx(h1, rows(2), rows(3), rows(4), PtuccsdThoulessMeasCfg()))
+        kwargs = dict(base=PtuccsdMeasCtx(h1, rows(2), rows(3), rows(4), PtuccsdMeasCfg()))
     head = np.array([1, 7, 3]) if kind.startswith("pt") else np.array([0, 4, 6, 10])
     tail = np.setdiff1d(np.arange(12), head)
     prob = np.arange(1, tail.size+1, dtype=float); prob /= prob.sum()
@@ -394,7 +394,7 @@ def test_job_and_pt_driver_release_old_arrays_before_production(monkeypatch, mix
         return BlockComponentRetuneResult(state, replace(c), 1, 1)
     guide_ops = SimpleNamespace(retune_block_energy=guide_tune if tune_guide else None)
     pt_ops = SimpleNamespace(retune_block_components=pt_tune if tune_pt else None,
-        use_for_population_control=True, combine_energy=lambda h0, c: c[0])
+        use_for_population_control=not tune_guide, combine_energy=lambda h0, c: c[0])
     params = QmcParams(n_eql_blocks=1, n_blocks=2)
 
     def owned_inputs():
@@ -462,9 +462,10 @@ def test_driver_installs_only_after_all_requested_tuning(monkeypatch, mixed, tun
     def pt_tune(*args, **kw):
         events.append("pt_tuned")
         return BlockComponentRetuneResult(state, "pt_final", 1, 1)
-    guide_ops = SimpleNamespace(retune_block_energy=guide_tune if tune_guide else None)
+    # A reusable guide can have its own tuner even in a PT-only measurement.
+    guide_ops = SimpleNamespace(retune_block_energy=guide_tune if mixed or tune_guide else None)
     estimator_ops = SimpleNamespace(retune_block_components=pt_tune if tune_pt else None,
-        use_for_population_control=True, combine_energy=lambda h0, c: c[0])
+        use_for_population_control=not tune_guide, combine_energy=lambda h0, c: c[0])
     class TransitionReached(Exception):
         pass
     def prepare(h, p, contexts, *, enabled, runtime):

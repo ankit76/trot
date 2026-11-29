@@ -9,6 +9,18 @@ from jax import lax
 _DOUBLES_PAIR_BATCH_SIZE = 1024
 
 
+def apply_pair_kernel(kernel, vectors):
+    """Apply real K to the final pair index, using K's precision for each product."""
+    def apply(component):
+        return jnp.einsum("pq,...q->...p", kernel, component.astype(kernel.dtype))
+
+    real = apply(vectors.real)
+    if not jnp.iscomplexobj(vectors):
+        return real
+    dtype = jnp.complex64 if kernel.dtype == jnp.float32 else jnp.complex128
+    return real.astype(dtype) + jnp.asarray(1j, dtype=dtype) * apply(vectors.imag)
+
+
 def apply_doubles(tensor, vectors, *, transpose=False, dtype=None, low_memory=False):
     """Contract a pair of tensor indices with the last two vector dimensions.
 

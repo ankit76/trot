@@ -11,8 +11,7 @@ from .meas.pair_sampling import with_local_cholesky_sampling
 from .meas.ptccsd_modes import PtccsdThoulessModeMeasCtx
 from .meas.ptuccsd_modes import PtuccsdModeMeasCtx
 from .meas.rhf import RhfMeasCtx
-from .meas.ucisd import UcisdMeasCtx
-from .meas.ucisd_k_modes import UcisdKModeMeasCtx
+from .meas.ucisd import UcisdKMeasCtx, UcisdMeasCtx
 from .meas.ucisd_modes import UcisdModeMeasCtx
 from .meas.uhf import UhfMeasCtx
 from .prop.chol_afqmc_ops import CholAfqmcCtx, _prepare_chol_for_vhs
@@ -22,9 +21,9 @@ from .sharding import (
 )
 
 
-_SAMPLED_CONTEXTS = (CisdModeMeasCtx, UcisdKModeMeasCtx,
+_SAMPLED_CONTEXTS = (CisdModeMeasCtx, UcisdModeMeasCtx,
                      PtccsdThoulessModeMeasCtx, PtuccsdModeMeasCtx)
-_GUIDE_CONTEXTS = (CisdMeasCtx, UcisdMeasCtx, UcisdModeMeasCtx, RhfMeasCtx, UhfMeasCtx)
+_GUIDE_CONTEXTS = (CisdMeasCtx, UcisdMeasCtx, RhfMeasCtx, UhfMeasCtx)
 
 
 def _sampling(ctx):
@@ -107,7 +106,7 @@ def _reorder_context(ctx, reorder):
     """Explicit field adapters: never guess axes from coincident array sizes."""
     if ctx is None:
         return None
-    if isinstance(ctx, (UcisdKModeMeasCtx, UcisdModeMeasCtx, PtuccsdModeMeasCtx)):
+    if isinstance(ctx, (UcisdKMeasCtx, UcisdModeMeasCtx, PtuccsdModeMeasCtx)):
         if isinstance(ctx, PtuccsdModeMeasCtx):
             base = replace(ctx.base, **{k: reorder(getattr(ctx.base, k)) for k in
                 ("chol_b", "rot_chol_a", "rot_chol_b")})

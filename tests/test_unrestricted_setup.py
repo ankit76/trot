@@ -13,7 +13,7 @@ from jax.sharding import Mesh, PartitionSpec as P
 
 from trot.ham.chol import HamChol
 from trot.meas.chol_setup import _transform_cholesky, transform_cholesky
-from trot.meas import ucisd, ucisdt, uhf, ptuccsd_thouless
+from trot.meas import ucisd, ucisdt, uhf, ptuccsd
 from trot.sharding import replicate, shard_model_axis
 
 
@@ -62,7 +62,7 @@ def test_contexts_preserve_orbital_rotations_and_singles(kind):
         np.testing.assert_allclose(ctx.rot_chol_b, np.einsum("pi,gij->gpj", beta[:, :2].T, chol), atol=2.e-12)
         return
     if kind == "ptuccsd":
-        ctx = ptuccsd_thouless.build_ptuccsd_thouless_meas_ctx(ham, trial)
+        ctx = ptuccsd.build_meas_ctx(ham, trial)
         np.testing.assert_allclose(ctx.rot_chol_a, np.einsum("pi,gpq->giq", trial.mo_t_a, chol), atol=2.e-12)
         np.testing.assert_allclose(ctx.rot_chol_b, np.einsum("pi,gpq->giq", trial.mo_t_b, expected_beta), atol=2.e-12)
     else:

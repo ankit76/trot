@@ -27,7 +27,7 @@ from .core.ops import (
     d_pt_component_sampling_noise_real,
 )
 from .core.system import System
-from .meas.pt2ccsd import get_init_pt2trial_energy
+from .meas.ptccsd import get_init_pt2trial_energy
 from .pair_sampling_runtime import prepare_local_cholesky_sampling
 from .prop.blocks import BlockFn, MixedBlockFn, MixedEstimatorBlockFn
 from .prop.types import PropOps, PropState, QmcParams, QmcParamsBase, QmcParamsFp
@@ -69,6 +69,9 @@ _COMPILER_MEMORY_ERROR_MARKERS = (
 class QmcResult(NamedTuple):
     """AFQMC estimates, block histories, observables, and raw diagnostics.
 
+    The first seven fields retain their original positional order. Access
+    additional diagnostics by name.
+
     ``stderr_energy`` is selected by ``error_method``.  Standard importance-
     sampled runs also retain the Gamma-method and blocking estimates and their
     reliability diagnostics in the explicitly named fields below.
@@ -80,6 +83,11 @@ class QmcResult(NamedTuple):
 
     mean_energy: jax.Array | float
     stderr_energy: jax.Array | float
+    block_energies: jax.Array
+    block_weights: jax.Array
+    block_observables: dict[str, jax.Array]
+    observable_means: dict[str, jax.Array]
+    observable_stderrs: dict[str, jax.Array]
     stderr_gamma: float | None
     stderr_blocking: float | None
     error_method: str
@@ -92,11 +100,6 @@ class QmcResult(NamedTuple):
     blocking_B_star: int | None
     blocking_plateau_found: bool
     blocking_selection_reason: str
-    block_energies: jax.Array
-    block_weights: jax.Array
-    block_observables: dict[str, jax.Array]
-    observable_means: dict[str, jax.Array]
-    observable_stderrs: dict[str, jax.Array]
     block_diagnostics: dict[str, jax.Array]
 
 
@@ -321,6 +324,32 @@ class MixedEstimatorQmcResult(NamedTuple):
     final_state: PropState
     guide_analysis: EnergyErrorAnalysis
     estimator_analysis: dict[str, Any]
+    block_observables: dict[str, jax.Array]
+    observable_means: dict[str, jax.Array]
+    observable_stderrs: dict[str, jax.Array]
+    guide_energy_label: str = "Guide"
+
+    @property
+    def mean_energy(self) -> float:
+        return self.estimator_mean_energy
+
+    @property
+    def stderr_energy(self) -> float:
+        return self.estimator_stderr_energy
+
+    @property
+    def block_energies(self) -> jax.Array:
+        """Real projected energies evaluated separately for each raw production block.
+
+        For nonlinear estimators, mean_energy combines the weighted component
+        means over the blocks selected by estimator_block_keep_mask.
+        """
+        return self.estimator_block_proxy_energies
+
+    @property
+    def block_weights(self) -> jax.Array:
+        """Projected-estimator denominators for the same raw production blocks."""
+        return self.estimator_block_weights
 
 
 def _weighted_block_mean(values: jax.Array, weights: jax.Array) -> jax.Array:
@@ -329,6 +358,27 @@ def _weighted_block_mean(values: jax.Array, weights: jax.Array) -> jax.Array:
     num = jnp.sum(weights.reshape(w_shape) * values, axis=0)
     zero = jnp.zeros_like(num)
     return jnp.where(w_sum == 0, zero, num / w_sum)
+
+
+def _observable_statistics(block_obs_s, block_w_s, b_star):
+    obs_means: dict[str, jax.Array] = {}
+    obs_stderrs: dict[str, jax.Array] = {}
+    for name, arr in block_obs_s.items():
+        if arr is None:
+            obs_means[name] = jnp.zeros((0,))
+            obs_stderrs[name] = jnp.zeros((0,))
+            continue
+        obs_means[name] = _weighted_block_mean(arr, block_w_s)
+        if b_star is not None and b_star >= 1:
+            num, denom = rebin_observable(np.asarray(arr), np.asarray(block_w_s), b_star)
+            if num.shape[0] >= 2:
+                _, se = jackknife_ratios(num, denom)
+                obs_stderrs[name] = jnp.asarray(se)
+            else:
+                obs_stderrs[name] = jnp.full(arr.shape[1:], jnp.nan)
+        else:
+            obs_stderrs[name] = jnp.full(arr.shape[1:], jnp.nan)
+    return obs_means, obs_stderrs
 
 
 def _initial_projected_estimator(
@@ -742,7 +792,9 @@ def make_run_mixed_estimator_blocks(
                 estimator_ops=estimator_ops,
                 estimator_ctx=estimator_ctx,
             )
-            return state, obs.scalars
+            values = dict(obs.scalars)
+            values.update({f"observable_{name}": arr for name, arr in obs.observables.items()})
+            return state, values
 
         return lax.scan(one_block, state0, xs=None, length=n_blocks)
 
@@ -1287,29 +1339,18 @@ def run_qmc(
             arr_s = arr_eq[:0]
         block_obs_all[name] = jnp.concatenate([arr_eq, arr_s], axis=0)
 
-    obs_means: dict[str, jax.Array] = {}
-    obs_stderrs: dict[str, jax.Array] = {}
-    b_star = blocking_stats.get("B_star")
-    for name in observable_names:
-        arr = block_obs_s[name]
-        if arr is None:
-            obs_means[name] = jnp.zeros((0,))
-            obs_stderrs[name] = jnp.zeros((0,))
-            continue
-        obs_means[name] = _weighted_block_mean(arr, block_w_s)
-        if b_star is not None and b_star >= 1:
-            num, denom = rebin_observable(np.asarray(arr), np.asarray(block_w_s), b_star)
-            if num.shape[0] >= 2:
-                _, se = jackknife_ratios(num, denom)
-                obs_stderrs[name] = jnp.asarray(se)
-            else:
-                obs_stderrs[name] = jnp.full(arr.shape[1:], jnp.nan)
-        else:
-            obs_stderrs[name] = jnp.full(arr.shape[1:], jnp.nan)
+    obs_means, obs_stderrs = _observable_statistics(
+        block_obs_s, block_w_s, blocking_stats.get("B_star")
+    )
 
     return QmcResult(
         mean_energy=mean,
         stderr_energy=err,
+        block_energies=block_e_all,
+        block_weights=block_w_all,
+        block_observables=block_obs_all,
+        observable_means=obs_means,
+        observable_stderrs=obs_stderrs,
         stderr_gamma=float(gamma_stats["se_gamma"]),
         stderr_blocking=(
             float(blocking_stats["se_star"]) if blocking_stats["se_star"] is not None else None
@@ -1324,11 +1365,6 @@ def run_qmc(
         blocking_B_star=blocking_stats["B_star"],
         blocking_plateau_found=bool(blocking_stats["plateau_found"]),
         blocking_selection_reason=str(blocking_stats["selection_reason"]),
-        block_energies=block_e_all,
-        block_weights=block_w_all,
-        block_observables=block_obs_all,
-        observable_means=obs_means,
-        observable_stderrs=obs_stderrs,
         block_diagnostics=block_diagnostics,
     )
 
@@ -1354,6 +1390,7 @@ def run_mixed_estimator_qmc(
     mesh: Mesh | None = None,
     runtime: QmcRuntime | None = None,
     sample_dir: str | Path | None = None,
+    observable_names: tuple[str, ...] = (),
 ) -> MixedEstimatorQmcResult:
     """Run one guide trajectory and evaluate arbitrary projected components.
 
@@ -1389,12 +1426,15 @@ def run_mixed_estimator_qmc(
     if params.n_eql_blocks < 0:
         raise ValueError("QmcParams.n_eql_blocks must be nonnegative.")
 
+    tune_guide = (
+        None if estimator_ops.use_for_population_control else guide_meas_ops.retune_block_energy
+    )
+
     if runtime is not None:
         ham_data, guide_prop_ctx, (guide_meas_ctx, estimator_ctx) = runtime.inputs(
             ham_data=ham_data, prop_ctx=guide_prop_ctx,
             contexts=(guide_meas_ctx, estimator_ctx),
-            retune=(guide_meas_ops.retune_block_energy is not None
-                    or estimator_ops.retune_block_components is not None),
+            retune=tune_guide is not None or estimator_ops.retune_block_components is not None,
             local_sampling=params.local_cholesky_sampling,
         )
 
@@ -1432,9 +1472,11 @@ def run_mixed_estimator_qmc(
             enabled=params.local_cholesky_sampling, runtime=runtime,
         )
 
-    if guide_meas_ops.retune_block_energy is None and estimator_ops.retune_block_components is None:
+    if tune_guide is None and estimator_ops.retune_block_components is None:
         prepare_sampling()
 
+    if observable_names:
+        mixed_block_fn = partial(mixed_block_fn, observable_names=observable_names)
     if mesh is None or mesh.size == 1:
         mixed_block_fn_sr = mixed_block_fn
     else:
@@ -1571,7 +1613,7 @@ def run_mixed_estimator_qmc(
         equilibration_estimator_weights = jnp.zeros((0,), dtype=jnp.complex128)
         print("  no equilibration blocks requested.")
 
-    if guide_meas_ops.retune_block_energy is not None:
+    if tune_guide is not None:
         print("\nRetuning guide block-energy sampling after equilibration:")
 
         def advance_for_retune(state_i, *, n_blocks: int):
@@ -1582,7 +1624,7 @@ def run_mixed_estimator_qmc(
             }
             return state_n, guide_scalars, ()
 
-        retuned = guide_meas_ops.retune_block_energy(
+        retuned = tune_guide(
             state,
             equilibration_energies,
             equilibration_weights,
@@ -1710,6 +1752,7 @@ def run_mixed_estimator_qmc(
     estimator_weight_chunks = []
     estimator_component_chunks = []
     guide_diagnostic_chunks: dict[str, list[jax.Array]] = {}
+    observable_chunks = {name: [] for name in observable_names}
     if print_every:
         print(
             f"{'':4s}{'block':>9s}  "
@@ -1731,6 +1774,8 @@ def run_mixed_estimator_qmc(
         guide_weight_chunks.append(scalars_chunk["guide_weight"])
         estimator_weight_chunks.append(scalars_chunk["estimator_weight"])
         estimator_component_chunks.append(scalars_chunk["estimator_components"])
+        for name in observable_names:
+            observable_chunks[name].append(scalars_chunk.pop(f"observable_{name}"))
         for name, values in scalars_chunk.items():
             if name not in (
                 "guide_energy",
@@ -1804,10 +1849,17 @@ def run_mixed_estimator_qmc(
             f"{batch_finished - run_started:8.1f}"
             f"{diagnostic_text}"
         )
+        stop_for_error = (
+            target_error is not None
+            and target_error > 0
+            and (estimator_progress.reliable or params.error_method == "blocking")
+            and np.isfinite(estimator_progress.stderr)
+            and estimator_progress.stderr <= target_error
+        )
         if sample_writer.path is not None:
             sample_writer.write(
                 start + n,
-                sampling_complete=start + n == params.n_blocks,
+                sampling_complete=start + n == params.n_blocks or stop_for_error,
                 guide_energies=guide_block_energies_so_far,
                 guide_weights=guide_block_weights_so_far,
                 weights=estimator_block_weights_so_far,
@@ -1815,10 +1867,17 @@ def run_mixed_estimator_qmc(
                 proxy_energies=estimator_progress_proxy,
                 keep_mask=estimator_progress_keep,
                 **{
+                    f"observable_{name}": jnp.concatenate(chunks)
+                    for name, chunks in observable_chunks.items()
+                },
+                **{
                     f"diagnostic_{name}": jnp.concatenate(chunks)
                     for name, chunks in guide_diagnostic_chunks.items()
                 },
             )
+        if stop_for_error:
+            print(f"Projected target error {target_error:.3e} reached at block {start + n}.")
+            break
         sampling_mark = batch_finished
 
     elapsed = time.perf_counter() - sampling_started
@@ -1890,13 +1949,20 @@ def run_mixed_estimator_qmc(
     _print_energy_error_analysis(estimator_error_analysis)
 
     print(
-        f"  completed {params.n_blocks} blocks in {elapsed:.1f} s; "
+        f"  completed {n_estimator_blocks} blocks in {elapsed:.1f} s; "
         f"{shift_energy_label.lower()} E={guide_analysis.mean:.10f} +/- "
         f"{guide_analysis.stderr:.3e}; "
         f"estimator E={estimator_error_analysis.mean:.10f} +/- "
         f"{estimator_stderr:.3e}."
     )
+    block_observables = {
+        name: jnp.concatenate(chunks) for name, chunks in observable_chunks.items()
+    }
+    obs_means, obs_stderrs = _observable_statistics(
+        block_observables, guide_block_weights, guide_analysis.blocking.get("B_star")
+    )
     return MixedEstimatorQmcResult(
+        guide_energy_label=shift_energy_label,
         guide_mean_energy=guide_analysis.mean,
         guide_stderr_energy=guide_analysis.stderr,
         estimator_mean_energy=estimator_error_analysis.mean,
@@ -1913,6 +1979,9 @@ def run_mixed_estimator_qmc(
         final_state=state,
         guide_analysis=guide_analysis,
         estimator_analysis=estimator_analysis,
+        block_observables=block_observables,
+        observable_means=obs_means,
+        observable_stderrs=obs_stderrs,
     )
 
 
@@ -2233,7 +2302,7 @@ def run_mixed_qmc(
     trial_block_t2_all = jnp.concatenate([trial_block_t2_eq, trial_block_t2_sp])
     trial_block_e0_all = jnp.concatenate([trial_block_e0_eq, trial_block_e0_sp])
     trial_block_e1_all = jnp.concatenate([trial_block_e1_eq, trial_block_e1_sp])
-    # esmitate of pt2ccsd energy sample, biased
+    # esmitate of ptccsd energy sample, biased
     trial_block_e_sp = (
         ham_data.h0 + trial_block_e0_sp + trial_block_e1_sp - trial_block_t2_sp * trial_block_e0_sp
     )
@@ -2471,6 +2540,11 @@ def run_qmc_fp(
     return QmcResult(
         mean_energy=mean,
         stderr_energy=err,
+        block_energies=block_e_all,
+        block_weights=block_w_all,
+        block_observables=block_obs_all,
+        observable_means=obs_means,
+        observable_stderrs=obs_stderrs,
         stderr_gamma=None,
         stderr_blocking=None,
         error_method="trajectory_standard_error",
@@ -2483,11 +2557,6 @@ def run_qmc_fp(
         blocking_B_star=None,
         blocking_plateau_found=False,
         blocking_selection_reason="not_applicable",
-        block_energies=block_e_all,
-        block_weights=block_w_all,
-        block_observables=block_obs_all,
-        observable_means=obs_means,
-        observable_stderrs=obs_stderrs,
         block_diagnostics={},
     )
 

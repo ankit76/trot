@@ -19,7 +19,7 @@ from .prop.chol_afqmc_ops import CholAfqmcCtx
 from .prop.types import PropOps, PropState, QmcParams, QmcParamsBase
 from .sharding import has_model_axis, replicate, shard_model_axis
 from .staging import HamInput, StagedInputs
-from .trial.cisd import CisdTrial
+from .trial.cisd import CisdKTrial, CisdTrial
 from .trial.rhf import RhfTrial
 
 print = partial(print, flush=True)
@@ -308,7 +308,7 @@ def _build_rhf_meas_ctx_from_host(
 
 def _build_cisd_meas_ctx_from_host(
     staged: StagedInputs,
-    trial_data: CisdTrial,
+    trial_data: CisdTrial | CisdKTrial,
     *,
     cfg: CisdMeasCfg,
     mesh: Mesh | None,
@@ -423,6 +423,8 @@ def _compact_ham_data_for_runtime(ham_data: Any, meas_ctx: Any) -> Any:
 
 @dataclass(frozen=True)
 class DefaultRuntimeLayout:
+    keep_full_chol: bool = False
+
     def make_initial_ham_data(self, ham: HamInput | HamChol, mesh: Mesh | None) -> HamChol:
         return _make_ham_data(ham, mesh, compact_chol=False)
 
@@ -464,7 +466,7 @@ class DefaultRuntimeLayout:
             )
             _setup_end(t_state, "propagation state ready")
 
-        if job.params_cls is QmcParams:
+        if job.params_cls is QmcParams and not self.keep_full_chol:
             ham_data_runtime = _compact_ham_data_for_runtime(ham_data_runtime, meas_ctx)
 
         return PreparedRuntime(
@@ -557,7 +559,7 @@ class CisdHostRuntimeLayout:
     ) -> PreparedRuntime:
         ham_data_runtime = job.ham_data
         trial_data = job.trial_data
-        assert isinstance(trial_data, CisdTrial)
+        assert isinstance(trial_data, (CisdTrial, CisdKTrial))
         trial_rdm1 = job.trial_ops.get_rdm1(trial_data)
 
         if prop_ctx is None:
@@ -607,6 +609,7 @@ def make_runtime_layout(
     *,
     staged: StagedInputs,
     allow_host_rhf: bool,
+    keep_full_chol: bool = False,
     trial_data_override: Any,
     trial_ops_override: Any,
     meas_ops_override: Any,
@@ -619,6 +622,7 @@ def make_runtime_layout(
         rhf_meas_cfg = get_rhf_meas_cfg(meas_ops_override)
     use_host_rhf = (
         allow_host_rhf
+        and not keep_full_chol
         and staged.trial.kind.lower() == "rhf"
         and staged.ham.basis == "restricted"
         and trial_data_override is None
@@ -647,4 +651,4 @@ def make_runtime_layout(
     )
     if use_host_cisd:
         return CisdHostRuntimeLayout(mixed_precision=mixed_precision, packed_cholesky=packed_cholesky)
-    return DefaultRuntimeLayout()
+    return DefaultRuntimeLayout(keep_full_chol=keep_full_chol)

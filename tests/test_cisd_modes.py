@@ -187,9 +187,7 @@ def test_restricted_dense_and_lanczos_factorizations_match():
 def test_restricted_dense_kernel_is_fortran_contiguous():
     dense_trial, _, expected, _ = _make_dense_and_mode_trials(seed=822)
 
-    kernel, _, _ = cisd_modes_module._restricted_k_matrix(
-        np.asarray(dense_trial.ci2)
-    )
+    kernel = cisd_modes_module.host_spin_adapted_kernel(np.asarray(dense_trial.ci2), order="F")
 
     assert kernel.flags.f_contiguous
     np.testing.assert_allclose(kernel, expected, rtol=0.0, atol=0.0)

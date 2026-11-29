@@ -12,15 +12,16 @@ import h5py
 import numpy as np
 
 from .core.system import System
-from .staging import StagedInputs, TrialInput, dump, load
+from .cc_amplitudes import connected_amplitudes
+from .staging import StagedInputs, TrialInput, dump, load_trial
 
 
 ModeSolver = Literal["auto", "dense", "lanczos"]
 
 
 @dataclass(frozen=True)
-class CisdModeConfig:
-    """Host-side CISD/UCISD mode selection.
+class CcModeConfig:
+    """Host-side mode selection for CI coefficients or connected CC amplitudes.
 
     A zero threshold or zero discarded-norm target requests the exact,
     full-rank mode representation.  A nonzero selection changes the trial
@@ -28,7 +29,7 @@ class CisdModeConfig:
     """
 
     threshold: float | None = None
-    discarded_norm_target: float | None = 0.0
+    discarded_norm_target: float | None = None
     minimum_rank: int = 0
     solver: ModeSolver = "auto"
     dense_max_dim: int | None = None
@@ -38,7 +39,7 @@ class CisdModeConfig:
 
     def __post_init__(self) -> None:
         if self.threshold is None and self.discarded_norm_target is None:
-            raise ValueError("CISD modes require a threshold or discarded_norm_target.")
+            object.__setattr__(self, "discarded_norm_target", 0.0)
         if self.threshold is not None and self.threshold < 0.0:
             raise ValueError("CISD mode threshold must be nonnegative.")
         if self.discarded_norm_target is not None and not (
@@ -58,13 +59,86 @@ class CisdModeConfig:
         if self.lanczos_maxiter is not None and self.lanczos_maxiter <= 0:
             raise ValueError("lanczos_maxiter must be positive when provided.")
 
-    def cache_key(self, trial_kind: str) -> str:
+    def cache_key(self, trial_kind: str, method: str = "cisd") -> str:
         kind = trial_kind.lower()
         if kind not in {"cisd", "ucisd"}:
-            raise ValueError(f"CISD mode caching does not support trial kind {trial_kind!r}.")
+            raise ValueError(
+                f"Mode compression requires staged trial kind cisd or ucisd, received {trial_kind!r}."
+            )
+        if method == "ptccsd":
+            kind = "ptccsd" if kind == "cisd" else "ptuccsd"
+        elif method != "cisd":
+            raise ValueError(f"Mode compression is available for cisd and ptccsd, got {method!r}.")
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(f"{kind}:{payload}".encode()).hexdigest()[:16]
         return f"{kind}_modes_{digest}"
+
+
+CisdModeConfig = CcModeConfig  # Original CISD workflow API.
+
+
+@dataclass(frozen=True)
+class _CcOptions:
+    """Run defaults explicitly chosen when staging a CC source."""
+
+    compression: float | None = None
+    pair_sampling: bool | None = None
+    guide_modes: CcModeConfig | None = None
+    estimator_modes: CcModeConfig | None = None
+
+    @classmethod
+    def resolve(
+        cls, saved, *, guide=None, estimator="ptccsd", compression=None,
+        pair_sampling=None, guide_modes=None, estimator_modes=None,
+    ):
+        if guide_modes is not None and guide not in (None, "cisd", "ucisd"):
+            raise ValueError("guide_modes requires a named CISD guide.")
+        if estimator_modes is not None and estimator not in ("cisd", "ptccsd"):
+            raise ValueError("estimator_modes requires a named cisd or ptccsd estimator.")
+        saved = saved or {}
+        if compression is None:
+            compression = saved.get("compression")
+            if guide_modes is None and saved.get("guide_modes") is not None:
+                guide_modes = CcModeConfig(**saved["guide_modes"])
+            if estimator_modes is None and saved.get("estimator_modes") is not None:
+                estimator_modes = CcModeConfig(**saved["estimator_modes"])
+        if compression is not None:
+            if (
+                not isinstance(compression, (float, int, np.floating, np.integer))
+                or isinstance(compression, (bool, np.bool_))
+                or not 0 <= compression < 1
+            ):
+                raise ValueError("compression must be a discarded-norm tolerance in [0, 1).")
+            compression = float(compression)
+        if pair_sampling is None:
+            pair_sampling = saved.get("pair_sampling")
+        if pair_sampling is not None:
+            if not isinstance(pair_sampling, (bool, np.bool_)):
+                raise TypeError("pair_sampling must be True, False, or None.")
+            pair_sampling = bool(pair_sampling)
+        return cls(compression, pair_sampling, guide_modes, estimator_modes)
+
+    @property
+    def sample(self) -> bool:
+        return self.pair_sampling if self.pair_sampling is not None else bool(self.compression)
+
+    def selections(self, guide, estimator):
+        common = None
+        if self.compression or self.sample:
+            common = CcModeConfig(discarded_norm_target=self.compression or 0.0)
+        return dict(
+            guide=guide,
+            guide_modes=(self.guide_modes or common) if guide in (None, "cisd", "ucisd") else None,
+            estimator=estimator,
+            estimator_modes=(
+                (self.estimator_modes or common) if estimator in ("ptccsd", "cisd") else None
+            ),
+        )
+
+    def metadata(self):
+        if self.compression is None and self.pair_sampling is None:
+            return None
+        return _jsonable_metadata({k: v for k, v in asdict(self).items() if v is not None})
 
 
 @dataclass(frozen=True)
@@ -197,106 +271,60 @@ def _prepare_from_trial(
     trial: TrialInput,
     config: CisdModeConfig,
     *,
+    method: str = "cisd",
     verbose: bool,
 ) -> PreparedCisdModes:
     kind = trial.kind.lower()
+    if kind not in ("cisd", "ucisd"):
+        raise ValueError(
+            f"Mode preparation requires staged trial kind 'cisd' or 'ucisd', got {kind!r}."
+        )
+    cache_key = config.cache_key(kind, method)
     started = time.perf_counter()
+    connected = method == "ptccsd"
+    raw = connected_amplitudes(trial) if connected else trial.data
+    prefix = "t" if connected else "ci"
+    options = dict(asdict(config), verbose=verbose)
     if kind == "cisd":
         from .trial.cisd_modes import factorize_cisd_k_modes
 
-        required = ("ci1", "ci2")
-        missing = tuple(name for name in required if name not in trial.data)
-        if missing:
-            raise KeyError(f"staged CISD trial is missing raw datasets: {missing}")
-        factorization = factorize_cisd_k_modes(
-            trial.data["ci2"],
-            threshold=config.threshold,
-            discarded_norm_target=config.discarded_norm_target,
-            minimum_rank=config.minimum_rank,
-            solver=config.solver,
-            dense_max_dim=config.dense_max_dim,
-            lanczos_initial_rank=config.lanczos_initial_rank,
-            lanczos_tol=config.lanczos_tol,
-            lanczos_maxiter=config.lanczos_maxiter,
-            verbose=verbose,
-        )
+        singles = raw[prefix + "1"]
+        factorization = factorize_cisd_k_modes(raw[prefix + "2"], **options)
         data = {
-            "ci1": np.asarray(trial.data["ci1"]),
-            "eigenvalues": np.asarray(factorization.eigenvalues),
-            "modes": np.asarray(factorization.modes),
-            "nocc_t_core": np.asarray(trial.data.get("nocc_t_core", 0), dtype=np.int64),
-            "nvir_t_outer": np.asarray(trial.data.get("nvir_t_outer", 0), dtype=np.int64),
+            prefix + "1": np.asarray(singles),
+            "nocc_t_core": np.asarray(raw.get("nocc_t_core", 0), dtype=np.int64),
+            "nvir_t_outer": np.asarray(raw.get("nvir_t_outer", 0), dtype=np.int64),
         }
-        pair_dimension = int(np.prod(data["ci1"].shape))
-        metadata = {
-            "trial_kind": kind,
-            "representation": "cisd_modes",
-            "pair_dimension": pair_dimension,
-            "mode_rank": factorization.rank,
-            "natural_mode_rank": factorization.natural_rank,
-            "solver": factorization.solver,
-            "dense_driver": factorization.dense_driver,
-            "threshold": factorization.threshold,
-            "discarded_norm_target": factorization.discarded_norm_target,
-            "discarded_norm_fraction": factorization.discarded_norm_fraction,
-        }
-    elif kind == "ucisd":
-        from .trial.ucisd_k_modes import factorize_ucisd_k_blocks
+        metadata = {"pair_dimension": int(np.size(singles))}
+        representation = "ptccsd_modes" if connected else "cisd_modes"
+    else:
+        from .trial.ucisd_modes import factorize_ucisd_k_modes
 
-        required = (
-            "mo_coeff_a",
-            "mo_coeff_b",
-            "ci1a",
-            "ci1b",
-            "ci2aa",
-            "ci2ab",
-            "ci2bb",
+        factorization = factorize_ucisd_k_modes(
+            *(raw[prefix + "2" + block] for block in ("aa", "ab", "bb")), **options
         )
-        missing = tuple(name for name in required if name not in trial.data)
-        if missing:
-            raise KeyError(f"staged UCISD trial is missing raw datasets: {missing}")
-        factorization = factorize_ucisd_k_blocks(
-            trial.data["ci2aa"],
-            trial.data["ci2ab"],
-            trial.data["ci2bb"],
-            threshold=config.threshold,
-            discarded_norm_target=config.discarded_norm_target,
-            minimum_rank=config.minimum_rank,
-            solver=config.solver,
-            dense_max_dim=config.dense_max_dim,
-            lanczos_initial_rank=config.lanczos_initial_rank,
-            lanczos_tol=config.lanczos_tol,
-            lanczos_maxiter=config.lanczos_maxiter,
-            verbose=verbose,
-        )
-        data = {
-            "mo_coeff_a": np.asarray(trial.data["mo_coeff_a"]),
-            "mo_coeff_b": np.asarray(trial.data["mo_coeff_b"]),
-            "c1a": np.asarray(trial.data["ci1a"]),
-            "c1b": np.asarray(trial.data["ci1b"]),
-            "eigenvalues": np.asarray(factorization.eigenvalues),
-            "modes": np.asarray(factorization.modes),
-        }
+        data = {key: np.asarray(raw[key]) for key in ("mo_coeff_a", "mo_coeff_b")}
+        for spin in ("a", "b"):
+            data[("t1" if connected else "c1") + spin] = np.asarray(raw[prefix + "1" + spin])
         metadata = {
-            "trial_kind": kind,
-            "representation": "ucisd_k_modes",
             "pair_dimensions": list(factorization.pair_dims),
             "combined_pair_dimension": factorization.combined_dim,
-            "mode_rank": factorization.rank,
-            "natural_mode_rank": factorization.natural_rank,
-            "solver": factorization.solver,
-            "dense_driver": factorization.dense_driver,
-            "threshold": factorization.threshold,
-            "discarded_norm_target": factorization.discarded_norm_target,
-            "discarded_norm_fraction": factorization.discarded_norm_fraction,
         }
-    else:
-        raise ValueError(
-            "CISD mode preparation requires staged trial kind 'cisd' or 'ucisd'; "
-            f"received {trial.kind!r}."
-        )
-
-    cache_key = config.cache_key(kind)
+        representation = "ptuccsd_modes" if connected else "ucisd_modes"
+    data.update(
+        eigenvalues=np.asarray(factorization.eigenvalues), modes=np.asarray(factorization.modes)
+    )
+    metadata.update(
+        trial_kind=kind,
+        representation=representation,
+        mode_rank=factorization.rank,
+        natural_mode_rank=factorization.natural_rank,
+        solver=factorization.solver,
+        dense_driver=factorization.dense_driver,
+        threshold=factorization.threshold,
+        discarded_norm_target=factorization.discarded_norm_target,
+        discarded_norm_fraction=factorization.discarded_norm_fraction,
+    )
     metadata.update(
         {
             "cache_key": cache_key,
@@ -338,6 +366,8 @@ def has_cached_cisd_modes(path: Union[str, Path], config: CisdModeConfig) -> boo
 def load_cached_cisd_modes(
     path: Union[str, Path],
     config: CisdModeConfig,
+    *,
+    method: str = "cisd",
 ) -> PreparedCisdModes | None:
     cache_path = Path(path).expanduser().resolve()
     if not cache_path.exists():
@@ -346,7 +376,7 @@ def load_cached_cisd_modes(
         if "trial" not in handle:
             return None
         kind = _h5_string(handle["trial"].attrs["kind"]).lower()
-        key = config.cache_key(kind)
+        key = config.cache_key(kind, method)
         group_path = _derived_group_path(key)
         if group_path not in handle:
             return None
@@ -362,12 +392,25 @@ def load_cached_cisd_modes(
     )
 
 
+def _write_mode_group(group: h5py.Group, prepared: PreparedCisdModes) -> None:
+    group.attrs["metadata_json"] = json.dumps(
+        prepared.metadata, sort_keys=True, separators=(",", ":")
+    )
+    data_group = group.create_group("data")
+    for name, value in prepared.data.items():
+        data_group.create_dataset(name, data=np.asarray(value))
+
+
 def _store_prepared_modes(
     path: Path,
     prepared: PreparedCisdModes,
     *,
     overwrite: bool,
 ) -> None:
+    if not overwrite:
+        with h5py.File(path, "r") as handle:
+            if _derived_group_path(prepared.cache_key) in handle:
+                return
     temporary_name = f"__tmp_{prepared.cache_key}_{uuid.uuid4().hex}"
     with h5py.File(path, "r+") as handle:
         trial_group = handle["trial"]
@@ -381,12 +424,7 @@ def _store_prepared_modes(
             if not overwrite:
                 return
         temporary = derived.create_group(temporary_name)
-        temporary.attrs["metadata_json"] = json.dumps(
-            prepared.metadata, sort_keys=True, separators=(",", ":")
-        )
-        data_group = temporary.create_group("data")
-        for name, value in prepared.data.items():
-            data_group.create_dataset(name, data=np.asarray(value))
+        _write_mode_group(temporary, prepared)
         handle.flush()
         if prepared.cache_key in derived:
             del derived[prepared.cache_key]
@@ -394,57 +432,88 @@ def _store_prepared_modes(
         handle.flush()
 
 
-def prepare_cisd_modes(
+def _prepare_selections(
+    source, selections, *, cache=None, persist=False, overwrite=False, verbose=False
+):
+    staged = source if isinstance(source, StagedInputs) else None
+    if staged is None:
+        path = Path(source).expanduser().resolve()
+        if cache is not None and Path(cache).expanduser().resolve() != path:
+            raise ValueError("cache must match the source archive.")
+    else:
+        path = staged.source_path if cache is None else Path(cache).expanduser().resolve()
+        if persist and path is not None and not path.exists():
+            dump(staged, path)
+
+    prepared = {}
+    raw = None
+    for method, config in selections:
+        if config is None or (method, config) in prepared:
+            continue
+        modes = None
+        if staged is not None and not overwrite:
+            key = config.cache_key(staged.trial.kind, method)
+            modes = staged.prepared_modes.get(key)
+            meta = staged.meta.get("trial_representation", {})
+            if modes is None and "modes" in staged.trial.data and meta.get("cache_key") == key:
+                modes = PreparedCisdModes(staged.trial.kind, key, staged.trial.data, meta)
+        if modes is not None and not persist:
+            prepared[method, config] = modes
+            continue
+        if modes is None and path is not None and not overwrite:
+            cached = load_cached_cisd_modes(path, config, method=method)
+            if cached is not None:
+                prepared[method, config] = cached
+                continue
+        if modes is None:
+            if raw is None:
+                raw = load_trial(path) if staged is None else staged.raw_trial()
+            modes = _prepare_from_trial(raw, config, method=method, verbose=verbose)
+        if persist and path is not None:
+            _store_prepared_modes(path, modes, overwrite=overwrite)
+        prepared[method, config] = modes
+    return prepared
+
+
+def prepare_cc_modes(
     staged_or_path: StagedInputs | str | Path,
-    config: CisdModeConfig,
+    config: CcModeConfig,
     *,
+    method: str = "cisd",
     cache: str | Path | None = None,
     overwrite: bool = False,
     verbose: bool = True,
 ) -> PreparedCisdModes:
-    """Build CISD modes on the host and optionally append them to a stage cache.
+    """Prepare a CISD or PT-CCSD representation and append it to the source archive, if any."""
+    selection = (method, config)
+    return _prepare_selections(
+        staged_or_path,
+        [selection],
+        cache=cache,
+        persist=True,
+        overwrite=overwrite,
+        verbose=verbose,
+    )[selection]
 
-    Raw amplitudes remain in ``trial/data``.  Derived mode data are written to
-    a sibling ``trial/derived/<configuration-key>`` group, making the cache
-    backward compatible with readers that know only the raw representation.
-    """
 
-    if isinstance(staged_or_path, (str, Path)):
-        source_path = Path(staged_or_path).expanduser().resolve()
-        if cache is not None and Path(cache).expanduser().resolve() != source_path:
-            raise ValueError("cache must match staged_or_path when preparing from a path.")
-        cached = load_cached_cisd_modes(source_path, config)
-        if cached is not None and not overwrite:
-            if verbose:
-                print(f"[modes] using cached derived trial {cached.cache_key} from {source_path}")
-            return cached
-        staged = load(source_path)
-        cache_path: Path | None = source_path
-    else:
-        staged = staged_or_path
-        cache_path = Path(cache).expanduser().resolve() if cache is not None else None
-        if cache_path is not None and cache_path.exists() and not overwrite:
-            cached = load_cached_cisd_modes(cache_path, config)
-            if cached is not None:
-                if verbose:
-                    print(
-                        f"[modes] using cached derived trial {cached.cache_key} "
-                        f"from {cache_path}"
-                    )
-                return cached
+def prepare_cisd_modes(staged_or_path, config, *, cache=None, overwrite=False, verbose=True):
+    """Prepare the CISD guide representation in an existing or new stage archive."""
+    return prepare_cc_modes(
+        staged_or_path, config, cache=cache, overwrite=overwrite, verbose=verbose
+    )
 
-    prepared = _prepare_from_trial(staged.trial, config, verbose=verbose)
-    if cache_path is not None:
-        if not cache_path.exists():
-            dump(staged, cache_path)
-        _store_prepared_modes(cache_path, prepared, overwrite=overwrite)
-        if verbose:
-            gib = prepared.metadata["storage_bytes"] / 1024**3
-            print(
-                f"[modes] stored derived trial {prepared.cache_key} in {cache_path} "
-                f"({gib:.3f} GiB)"
-            )
-    return prepared
+
+def selected_modes(
+    source, guide_modes, estimator_modes, estimator, *, guide=None, persist=True, verbose=False
+):
+    if guide_modes is not None and guide not in (None, "cisd", "ucisd"):
+        raise ValueError("Guide mode compression requires a CISD guide.")
+    return _prepare_selections(
+        source,
+        [("cisd", guide_modes), (estimator, estimator_modes)],
+        persist=persist,
+        verbose=verbose,
+    )
 
 
 def cached_representation_key(
@@ -462,31 +531,53 @@ def cached_representation_key(
 def _make_pair_sampling_configs(
     *,
     trial_kind: str,
-    n_chol: int,
+    n_chol: int | None,
     config: CisdPairSamplingConfig | None,
 ) -> tuple[Any | None, Any | None]:
-    if config is None or n_chol <= 1:
-        if config is not None and n_chol <= 1:
-            print("[sampling] one Cholesky vector: using deterministic CISD energy.")
+    if config is None or (n_chol is not None and n_chol <= 1):
         return None, None
 
-    head_size = min(
-        n_chol - 1,
-        max(0, int(round(config.initial_head_fraction * n_chol))),
-    )
-    common_sampling = dict(
-        chol_head_size=head_size,
-        pair_sample_size=config.initial_pair_sample_size,
-        rank_head_by_guide=True,
-        guide_chol_batch_size=config.guide_chol_batch_size,
-        head_chol_batch_size=config.head_chol_batch_size,
+    common = dict(
         tail_probability_uniform_mix=config.tail_probability_uniform_mix,
         track_half_sample_diagnostic=True,
-        guard_head_deviations=True,
         walker_guide_policy="head_rms",
         walker_guide_weight_mix=config.walker_guide_weight_mix,
     )
-    common_tuning = dict(
+    if trial_kind in ("cisd", "ucisd"):
+        common["guard_head_deviations"] = True
+    if trial_kind == "cisd":
+        from .meas.cisd_modes import (
+            CisdModePairSamplingCfg as Sampling, CisdModePairTuningCfg as Tuning,
+        )
+    elif trial_kind == "ucisd":
+        from .meas.ucisd_modes import (
+            UcisdModePairSamplingCfg as Sampling, UcisdModePairTuningCfg as Tuning,
+        )
+    elif trial_kind == "ptccsd":
+        from .meas.ptccsd_modes import (
+            PtccsdModePairSamplingCfg as Sampling, PtccsdModePairTuningCfg as Tuning,
+        )
+    elif trial_kind == "ptuccsd":
+        from .meas.ptuccsd_modes import (
+            PtuccsdModePairSamplingCfg as Sampling, PtuccsdModePairTuningCfg as Tuning,
+        )
+    else:
+        raise ValueError(f"Unsupported pair-sampling trial kind {trial_kind!r}.")
+
+    def initial_sampling(n: int):
+        head = min(n - 1, round(config.initial_head_fraction * n)) if n > 1 else n
+        return Sampling(
+            chol_head_size=head,
+            pair_sample_size=config.initial_pair_sample_size,
+            rank_head_by_guide=True,
+            guide_chol_batch_size=config.guide_chol_batch_size,
+            head_chol_batch_size=config.head_chol_batch_size,
+            **common,
+        )
+
+    # Standalone PySCF roles do not need a Hamiltonian until the context is built.
+    sampling = initial_sampling if n_chol is None else initial_sampling(n_chol)
+    tuning = Tuning(
         guide_policy="population_rms",
         final_error_target_ha=None,
         final_error_sampling_fraction=config.final_error_sampling_fraction,
@@ -499,29 +590,10 @@ def _make_pair_sampling_configs(
         tuning_population_spacing_blocks=config.tuning_population_spacing_blocks,
         production_initial_n_chunks=config.production_initial_n_chunks,
         production_head_chol_batch_size=config.head_chol_batch_size,
-        tail_probability_uniform_mix=config.tail_probability_uniform_mix,
-        track_half_sample_diagnostic=True,
-        guard_head_deviations=True,
-        walker_guide_policy="head_rms",
-        walker_guide_weight_mix=config.walker_guide_weight_mix,
         settling_blocks=config.settling_blocks,
+        **common,
     )
-    if trial_kind == "cisd":
-        from .meas.cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
-
-        return CisdModePairSamplingCfg(**common_sampling), CisdModePairTuningCfg(
-            **common_tuning
-        )
-    if trial_kind == "ucisd":
-        from .meas.ucisd_k_modes import (
-            UcisdKModePairSamplingCfg,
-            UcisdKModePairTuningCfg,
-        )
-
-        return UcisdKModePairSamplingCfg(**common_sampling), UcisdKModePairTuningCfg(
-            **common_tuning
-        )
-    raise ValueError(f"unsupported CISD trial kind {trial_kind!r}.")
+    return sampling, tuning
 
 
 def make_cisd_runtime_bundle(
@@ -534,20 +606,48 @@ def make_cisd_runtime_bundle(
     """Resolve retained modes and measurement policy during job assembly."""
 
     kind = staged.trial.kind.lower()
-    data = staged.trial.data
-    if "eigenvalues" in data and "modes" in data:
-        prepared_data = {name: np.asarray(value) for name, value in data.items()}
-        metadata = dict(staged.meta.get("trial_representation", {}))
-    else:
-        prepared = _prepare_from_trial(staged.trial, workflow.modes, verbose=True)
-        prepared_data = prepared.data
-        metadata = prepared.metadata
-
-    energy_sampling, energy_tuning = _make_pair_sampling_configs(
-        trial_kind=kind,
-        n_chol=int(staged.ham.chol.shape[0]),
-        config=workflow.pair_sampling,
+    if kind not in ("cisd", "ucisd"):
+        raise ValueError(
+            f"CisdWorkflowConfig requires staged trial kind 'cisd' or 'ucisd', got {kind!r}."
+        )
+    key = workflow.modes.cache_key(kind)
+    prepared = staged.prepared_modes.get(key)
+    if prepared is None:
+        prepared = prepare_cc_modes(staged, workflow.modes)
+    trial_data, trial_ops, meas_ops = _cisd_mode_ops(
+        sys,
+        prepared,
+        workflow,
+        mixed_precision,
+        n_chol=staged.ham.chol.shape[0],
     )
+    runtime_meta = dict(staged.meta)
+    runtime_meta["trial_representation"] = prepared.metadata
+    runtime_meta["cisd_workflow"] = _jsonable_metadata(asdict(workflow))
+    runtime_staged = replace(
+        staged,
+        trial=replace(staged.trial, data=prepared.data),
+        original_trial=staged.raw_trial() if staged.source_path is None else None,
+        prepared_modes={**staged.prepared_modes, prepared.cache_key: prepared},
+        meta=runtime_meta,
+    )
+    return CisdRuntimeBundle(
+        staged=runtime_staged,
+        trial_data=trial_data,
+        trial_ops=trial_ops,
+        meas_ops=meas_ops,
+    )
+
+
+def _cisd_mode_ops(sys, prepared, workflow, mixed_precision, *, n_chol=None):
+    kind, prepared_data = prepared.trial_kind, prepared.data
+    energy_sampling, energy_tuning = None, None
+    if workflow.pair_sampling is not None:
+        energy_sampling, energy_tuning = _make_pair_sampling_configs(
+            trial_kind=kind,
+            n_chol=n_chol,
+            config=workflow.pair_sampling,
+        )
     if kind == "cisd":
         from .meas.cisd_modes import make_cisd_mode_meas_ops
         from .trial.cisd_modes import make_cisd_mode_trial_data, make_cisd_mode_trial_ops
@@ -566,19 +666,19 @@ def make_cisd_runtime_bundle(
             energy_tuning=energy_tuning,
         )
     elif kind == "ucisd":
-        from .meas.ucisd_k_modes import make_ucisd_k_mode_meas_ops
-        from .trial.ucisd_k_modes import (
-            make_ucisd_k_mode_trial_data,
-            make_ucisd_k_mode_trial_ops,
+        from .meas.ucisd_modes import make_ucisd_mode_meas_ops
+        from .trial.ucisd_modes import (
+            make_ucisd_mode_trial_data,
+            make_ucisd_mode_trial_ops,
         )
 
-        trial_data = make_ucisd_k_mode_trial_data(
+        trial_data = make_ucisd_mode_trial_data(
             prepared_data,
             sys,
             mixed_precision=mixed_precision,
         )
-        trial_ops = make_ucisd_k_mode_trial_ops(sys)
-        meas_ops = make_ucisd_k_mode_meas_ops(
+        trial_ops = make_ucisd_mode_trial_ops(sys)
+        meas_ops = make_ucisd_mode_meas_ops(
             sys,
             memory_mode=workflow.memory_mode,
             mixed_precision=mixed_precision,
@@ -588,27 +688,14 @@ def make_cisd_runtime_bundle(
         )
     else:
         raise ValueError(
-            "CisdWorkflowConfig requires staged trial kind 'cisd' or 'ucisd'; "
-            f"received {staged.trial.kind!r}."
+            f"CisdWorkflowConfig requires staged trial kind 'cisd' or 'ucisd'; received {kind!r}."
         )
 
-    runtime_meta = dict(staged.meta)
-    runtime_meta["trial_representation"] = metadata
-    runtime_meta["cisd_workflow"] = _jsonable_metadata(asdict(workflow))
-    runtime_staged = replace(
-        staged,
-        trial=replace(staged.trial, data=prepared_data),
-        meta=runtime_meta,
-    )
-    return CisdRuntimeBundle(
-        staged=runtime_staged,
-        trial_data=trial_data,
-        trial_ops=trial_ops,
-        meas_ops=meas_ops,
-    )
+    return trial_data, trial_ops, meas_ops
 
 
 __all__ = [
+    "CcModeConfig",
     "CisdModeConfig",
     "CisdPairSamplingConfig",
     "CisdRuntimeBundle",
@@ -618,5 +705,6 @@ __all__ = [
     "has_cached_cisd_modes",
     "load_cached_cisd_modes",
     "make_cisd_runtime_bundle",
+    "prepare_cc_modes",
     "prepare_cisd_modes",
 ]

@@ -15,8 +15,8 @@ workflow on setup AFQMC/pt2CCSD (Manually)
 4. Run the mixed AFQMC via run_mixed_qmc().
 5. Post-process the raw block data with clean_pt2ccsd() and blocking analysis.
 
-Note: trot does not yet have a single high-level interface for
-pt2CCSD (unlike Afqmc for CISD).  All setup steps are therefore explicit here.
+The high-level API selects this guide and estimator with
+`Afqmc(mycc, guide="hf", estimator="ptccsd")`.
 """
 
 from trot import config
@@ -29,17 +29,17 @@ from pyscf import cc, gto, scf
 from trot.core.system import System
 from trot.driver import run_mixed_qmc
 from trot.ham.chol import HamChol
-from trot.meas.pt2ccsd import (
-    Pt2ccsdMeasCfg,
+from trot.meas.ptccsd import (
+    PtccsdMeasCfg,
     build_meas_ctx,
-    make_pt2ccsd_meas_ops,
+    make_ptccsd_meas_ops,
 )
 from trot.meas.rhf import make_rhf_meas_ops
 from trot.prop.afqmc import make_prop_ops
 from trot.prop.blocks import block_mixed
 from trot.prop.types import QmcParams
 from trot.staging import StagedMfOrCc, _stage_pt2ccsd_input, stage
-from trot.trial.pt2ccsd import Pt2ccsdTrial
+from trot.trial.ptccsd import PtccsdTrial
 from trot.trial.rhf import RhfTrial, make_rhf_trial_ops
 
 # =============================================================================
@@ -121,12 +121,12 @@ guide_data = RhfTrial(
 # Trial wavefunction: pt2CCSD.
 # _stage_pt2ccsd_input extracts the CC MO coefficients (mo_t) and the
 # t2 amplitudes from the CCSD object and stores them in a StagedInputs.
-# Pt2ccsdTrial is the low-level JAX array container for the trial.
+# PtccsdTrial is the low-level JAX array container for the trial.
 
 trial_obj = StagedMfOrCc(mycc, frozen=None)
 staged_trial = _stage_pt2ccsd_input(trial_obj)
 
-trial_data = Pt2ccsdTrial(
+trial_data = PtccsdTrial(
     mo_t=jnp.asarray(staged_trial.data["mo_t"]),
     t2=jnp.asarray(staged_trial.data["t2"]),
 )
@@ -139,7 +139,7 @@ trial_data = Pt2ccsdTrial(
 # memory_mode="low" (currently doesn't matter in pt2CCSD trial)
 # recomputing them on the fly — preferred for large systems.
 
-trial_cfg = Pt2ccsdMeasCfg(memory_mode="low")
+trial_cfg = PtccsdMeasCfg(memory_mode="low")
 trial_meas_ctx = build_meas_ctx(ham_data, trial_data, trial_cfg)
 
 # =============================================================================
@@ -159,7 +159,7 @@ trial_meas_ctx = build_meas_ctx(ham_data, trial_data, trial_cfg)
 guide_ops = make_rhf_trial_ops(sys)
 guide_meas_ops = make_rhf_meas_ops(sys)
 guide_prop_ops = make_prop_ops(ham_data.basis, sys.walker_kind)
-trial_meas_ops = make_pt2ccsd_meas_ops(sys, mixed_precision=False)
+trial_meas_ops = make_ptccsd_meas_ops(sys, mixed_precision=False)
 
 # =============================================================================
 # Section 7: QMC parameters

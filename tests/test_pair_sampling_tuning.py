@@ -15,12 +15,12 @@ import pytest
 from trot.prop.types import PropState
 
 
-@pytest.fixture(params=["cisd", "ucisd_k", "ptccsd", "ptuccsd"])
+@pytest.fixture(params=["cisd", "ucisd", "ptccsd", "ptuccsd"])
 def tuner(request):
     kind = request.param
     prefix = {
         "cisd": "CisdMode",
-        "ucisd_k": "UcisdKMode",
+        "ucisd": "UcisdMode",
         "ptccsd": "PtccsdMode",
         "ptuccsd": "PtuccsdMode",
     }[kind]

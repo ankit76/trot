@@ -199,7 +199,7 @@ def test_ucisd_kernel_and_trial_data_conversion_discard_dense_blocks():
     )
     converted_from_k = make_ucisd_k_trial_data(
         {
-            "mo_coeff_a": dense.mo_coeff_a,
+            "mo_coeff_a": dense.mo_coeff_a[:, :dense.nocc[0]],
             "mo_coeff_b": dense.mo_coeff_b,
             "c1a": dense.c1a,
             "c1b": dense.c1b,
@@ -216,6 +216,8 @@ def test_ucisd_kernel_and_trial_data_conversion_discard_dense_blocks():
     )
     np.testing.assert_allclose(converted.k, trial.k, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(converted_from_k.k, trial.k, rtol=0.0, atol=0.0)
+    walker = _walker(trial)
+    np.testing.assert_allclose(k_overlap_r(walker, converted_from_k), dense_overlap_r(walker, dense))
     assert converted.k.dtype == jnp.float64
     assert not hasattr(converted, "c2aa")
     assert not hasattr(converted, "c2ab")
@@ -287,6 +289,8 @@ def test_k_force_bias_and_energy_match_dense_in_double_precision():
         n_chol=7,
         basis="restricted",
     )
+    assert build_dense_meas_ctx(ham, dense).cfg.memory_mode == "low"
+    assert build_k_meas_ctx(ham, trial).base.cfg.memory_mode == "high"
     dense_ctx = build_dense_meas_ctx(ham, dense, cfg=_double_cfg())
     k_ctx = build_k_meas_ctx(ham, trial, cfg=_double_cfg())
     walker = _walker(trial, 1549)
@@ -360,8 +364,7 @@ def test_k_trial_and_measurement_validation():
         make_ucisd_k_trial_ops(unrestricted)
     with pytest.raises(ValueError, match="only restricted walkers"):
         make_ucisd_k_meas_ops(unrestricted)
-    with pytest.raises(ValueError, match="memory_mode='high'"):
-        make_ucisd_k_meas_ops(restricted, memory_mode="low")
+    assert get_ucisd_k_meas_cfg(make_ucisd_k_meas_ops(restricted, memory_mode="low")).memory_mode == "low"
 
 
 def test_k_trial_runs_a_restricted_afqmc_smoke_calculation():

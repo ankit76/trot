@@ -12,15 +12,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tests.helpers.pt_guide_reference import ucc_exponential_overlap, ucc_force_bias
 from trot.core.system import System
 from trot.ham.chol import HamChol
-from trot.trial import ucisd, ucisd_k, ucisd_k_modes
-from trot.trial import ptuccsd_thouless, ptuccsd_modes
+from trot.trial import ucisd, ucisd_k, ucisd_modes
+from trot.trial import ptuccsd, ptuccsd_modes
 from trot.meas import ucisd as ci_meas
-from trot.meas import ptuccsd_thouless as pt_meas
+from trot.meas import ptuccsd as pt_meas
 from trot.meas import ptuccsd_modes as pt_mode_meas
 from trot.meas import ucisd_k as ci_k_meas
-from trot.meas import ucisd_k_modes as ci_mode_meas
+from trot.meas import ucisd_modes as ci_mode_meas
 
 
 def _inputs(nva=3, nvb=2):
@@ -87,8 +88,8 @@ def _assert(a, b):
 
 @pytest.mark.parametrize(
     "representation,memory_mode",
-    [(r, "high") for r in ["ucisd", "ucisd_k", "ucisd_k_modes", "ucisd_modes"]]
-    + [("ucisd", "low")],
+    [(r, "high") for r in ["ucisd", "ucisd_k", "ucisd_modes"]]
+    + [("ucisd", "low"), ("ucisd_k", "low")],
 )
 def test_compact_ci_matches_zero_padded(representation, memory_mode):
     data, padded, w, ham, sys = _inputs()
@@ -99,33 +100,16 @@ def test_compact_ci_matches_zero_padded(representation, memory_mode):
         {
             "ucisd": "make_ucisd_trial_data",
             "ucisd_k": "make_ucisd_k_trial_data",
-            "ucisd_k_modes": "make_ucisd_k_mode_trial_data",
             "ucisd_modes": "make_ucisd_mode_trial_data",
         }[representation],
     )
     kw = {"mixed_precision": False} if "modes" in representation else {}
     data = {**data, "c1a": data["ci1a"], "c1b": data["ci1b"]}
-    if representation == "ucisd_k_modes":
+    if representation == "ucisd_modes":
         ev, vec = np.linalg.eigh(
             ucisd_k.build_ucisd_kernel(data["ci2aa"], data["ci2ab"], data["ci2bb"])
         )
         data.update(eigenvalues=ev, modes=vec.T)
-    elif representation == "ucisd_modes":
-        aa = data["ci2aa"].reshape(9, 9)
-        ab = data["ci2ab"].reshape(9, 4)
-        bb = data["ci2bb"].reshape(4, 4)
-        ea, va = np.linalg.eigh(aa)
-        eb, vb = np.linalg.eigh(bb)
-        u, s, v = np.linalg.svd(ab, full_matrices=False)
-        data.update(
-            eigenvalues_aa=ea,
-            modes_aa=va.T.reshape(9, 3, 3),
-            eigenvalues_bb=eb,
-            modes_bb=vb.T.reshape(4, 2, 2),
-            singular_values_ab=s,
-            left_modes_ab=u.T.reshape(4, 3, 3),
-            right_modes_ab=v.reshape(4, 2, 2),
-        )
     trial = factory(data, sys, **kw)
     assert trial.norb == 7 and trial.nvir == (3, 2)
     meas = import_module("trot.meas." + representation)
@@ -179,42 +163,28 @@ def _pt_data(data):
 @pytest.mark.parametrize("nva,nvb", [(3, 2), (2, 0)])
 def test_compact_pt_dense_and_modes_match_zero_padded(memory_mode, nva, nvb):
     data, padded, w, ham, sys = _inputs(nva, nvb)
-    trial = ptuccsd_thouless.make_ptuccsd_thouless_trial_data(_pt_data(data), sys)
-    full = ptuccsd_thouless.make_ptuccsd_thouless_trial_data(_pt_data(padded), sys)
+    trial = ptuccsd.make_ptuccsd_trial_data(_pt_data(data), sys)
+    full = ptuccsd.make_ptuccsd_trial_data(_pt_data(padded), sys)
     mode = ptuccsd_modes.make_ptuccsd_thouless_mode_trial_data(
         _pt_data(data), sys, mixed_precision=False
     )
     assert trial.nvir == mode.nvir == (nva, nvb)
     assert mode.modes.shape[1] == 3 * nva + 2 * nvb
     assert trial.mo_t_a.shape == full.mo_t_a.shape == (7, 3)
-    cfg = _cfg(pt_meas.PtuccsdThoulessMeasCfg, memory_mode)
+    cfg = _cfg(pt_meas.PtuccsdMeasCfg, memory_mode)
     mcfg = _cfg(pt_mode_meas.PtuccsdModeMeasCfg, memory_mode)
-    fctx = pt_meas.build_ptuccsd_thouless_meas_ctx(ham, full, cfg)
-    expected = pt_meas.components_ptuccsd_thouless_rw_rh(w, ham, fctx, full)
-    for t, m, tm, c in [
-        (
-            trial,
-            pt_meas,
-            ptuccsd_thouless,
-            pt_meas.build_ptuccsd_thouless_meas_ctx(ham, trial, cfg),
-        ),
-        (
-            mode,
-            pt_mode_meas,
-            ptuccsd_modes,
-            pt_mode_meas.build_ptuccsd_mode_meas_ctx(ham, mode, mcfg),
-        ),
-    ]:
-        _assert(jax.jit(tm.overlap_r)(w, t), ptuccsd_thouless.overlap_r(w, full))
-        _assert(tm.get_rdm1(t), ptuccsd_thouless.get_rdm1(full))
-        fn = (
-            m.components_ptuccsd_thouless_rw_rh if m is pt_meas else m.components_ptuccsd_mode_rw_rh
-        )
-        _assert(jax.jit(fn)(w, ham, c, t), expected)
-        _assert(
-            jax.jit(m.force_bias_kernel_rw_rh)(w, ham, c, t),
-            pt_meas.force_bias_kernel_rw_rh(w, ham, fctx, full),
-        )
+    fctx = pt_meas.build_meas_ctx(ham, full, cfg)
+    expected = pt_meas.components_rw_rh(w, ham, fctx, full)
+    ctx = pt_meas.build_meas_ctx(ham, trial, cfg)
+    mctx = pt_mode_meas.build_ptuccsd_mode_meas_ctx(ham, mode, mcfg)
+    _assert(jax.jit(pt_meas.components_rw_rh)(w, ham, ctx, trial), expected)
+    _assert(jax.jit(pt_mode_meas.components_ptuccsd_mode_rw_rh)(w, ham, mctx, mode), expected)
+    _assert(ptuccsd.reference_overlap_r(w, trial), ptuccsd.reference_overlap_r(w, full))
+    _assert(ptuccsd_modes.get_rdm1(mode), ptuccsd.get_rdm1(full))
+    expected_overlap = ucc_exponential_overlap(w, full)
+    _assert(jax.jit(ptuccsd_modes.overlap_r)(w, mode), expected_overlap)
+    _assert(jax.jit(pt_mode_meas.force_bias_kernel_rw_rh)(w, ham, mctx, mode),
+            ucc_force_bias(w, ham.chol, full))
     cached = {
         k: getattr(mode, k)
         for k in ("mo_t_a", "mo_t_b", "mo_coeff_b", "eigenvalues", "modes", "nvir_t_outer")
@@ -222,7 +192,7 @@ def test_compact_pt_dense_and_modes_match_zero_padded(memory_mode, nva, nvb):
     restored = ptuccsd_modes.make_ptuccsd_thouless_mode_trial_data(
         cached, sys, mixed_precision=False
     )
-    _assert(jax.jit(ptuccsd_modes.overlap_r)(w, restored), ptuccsd_thouless.overlap_r(w, full))
+    _assert(jax.jit(ptuccsd_modes.overlap_r)(w, restored), expected_overlap)
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -232,7 +202,7 @@ def test_k_mode_force_bias_contracts_only_native_fno_rows(mixed, nva, nvb, monke
     values, vectors = np.linalg.eigh(
         ucisd_k.build_ucisd_kernel(data["ci2aa"], data["ci2ab"], data["ci2bb"])
     )
-    trial = ucisd_k_modes.make_ucisd_k_mode_trial_data(
+    trial = ucisd_modes.make_ucisd_mode_trial_data(
         dict(data, c1a=data["ci1a"], c1b=data["ci1b"], eigenvalues=values, modes=vectors.T),
         sys, mixed_precision=mixed,
     )
@@ -365,12 +335,12 @@ def test_compact_pt_local_head_and_sharded_guide_match_oracles(n_data, n_model):
     trial = ptuccsd_modes.make_ptuccsd_thouless_mode_trial_data(
         _pt_data(data), sys, mixed_precision=False
     )
-    full = ptuccsd_thouless.make_ptuccsd_thouless_trial_data(_pt_data(padded), sys)
-    fctx = pt_meas.build_ptuccsd_thouless_meas_ctx(ham, full, _cfg(pt_meas.PtuccsdThoulessMeasCfg))
+    full = ptuccsd.make_ptuccsd_trial_data(_pt_data(padded), sys)
+    fctx = pt_meas.build_meas_ctx(ham, full, _cfg(pt_meas.PtuccsdMeasCfg))
     walkers = jnp.stack([w, w + 0.01j, w - 0.02, w + 0.01])
     weights = jnp.asarray([1.0 + 0.2j, 0.7 - 0.1j, 1.3 + 0.4j, 0.9 - 0.3j])
     expected = jax.vmap(
-        pt_meas.components_ptuccsd_thouless_rw_rh, in_axes=(0, None, None, None)
+        pt_meas.components_rw_rh, in_axes=(0, None, None, None)
     )(walkers, ham, fctx, full)
     mesh = Mesh(np.array(jax.local_devices()[:4]).reshape(n_data, n_model), ("data", "model"))
     nx = ham.chol.shape[0]
@@ -395,7 +365,7 @@ def test_compact_pt_local_head_and_sharded_guide_match_oracles(n_data, n_model):
     values, vectors = np.linalg.eigh(
         ucisd_k.build_ucisd_kernel(data["ci2aa"], data["ci2ab"], data["ci2bb"])
     )
-    guide = ucisd_k_modes.make_ucisd_k_mode_trial_data(
+    guide = ucisd_modes.make_ucisd_mode_trial_data(
         dict(data, c1a=data["ci1a"], c1b=data["ci1b"], eigenvalues=values, modes=vectors.T),
         sys, mixed_precision=False,
     )
@@ -453,7 +423,7 @@ def test_pyscf_fno_staging_and_mode_cache(pyscf_fno_cc, tmp_path):
     prepared = prepare_cisd_modes(path, cfg, verbose=False)
     reloaded = staging.load(path, derived_trial_key=prepared.cache_key)
     sys = System(26, (5, 5), "restricted")
-    mode = ucisd_k_modes.make_ucisd_k_mode_trial_data(
+    mode = ucisd_modes.make_ucisd_mode_trial_data(
         reloaded.trial.data, sys, mixed_precision=False
     )
     assert mode.pair_dim == (25, 20)
@@ -464,6 +434,22 @@ def test_pyscf_fno_staging_and_mode_cache(pyscf_fno_cc, tmp_path):
     )
     assert pt.nvir == (5, 4) and pt.nvir_t_outer == (16, 17)
     assert pt.mo_t_a.shape == pt.mo_t_b.shape == (26, 5)
+
+    from trot.setup import make_estimator
+
+    from dataclasses import replace
+
+    legacy = replace(staged, trial=replace(staged.trial, data=dict(staged.trial.data)))
+    recovered = make_estimator(legacy).data
+    raw_pt = make_estimator(path).data
+    for block, raw in zip(("aa", "ab", "bb"), fno.t2):
+        np.testing.assert_array_equal(getattr(raw_pt, "t2" + block), raw.transpose(0, 2, 1, 3))
+        np.testing.assert_allclose(
+            getattr(recovered, "t2" + block), raw.transpose(0, 2, 1, 3), atol=1e-15
+        )
+    cached_pt = make_estimator(loaded, modes=cfg).data
+    assert cached_pt.nvir == pt.nvir and cached_pt.nvir_t_outer == pt.nvir_t_outer
+    np.testing.assert_array_equal(cached_pt.mo_coeff_b, staged.trial.data["mo_coeff_b"])
 
 
 def test_staging_rejects_unsupported_occupied_freezing(pyscf_fno_cc):
@@ -504,11 +490,11 @@ def test_compact_pt_pair_sampling_matches_padded(head):
 
 @pytest.mark.parametrize("head", [2, 5])
 def test_compact_ci_pair_sampling_matches_padded(head):
-    from trot.meas import ucisd_k_modes as meas
+    from trot.meas import ucisd_modes as meas
 
     data, padded, w, ham, sys = _inputs()
     cfg = _cfg(ci_meas.UcisdMeasCfg)
-    sampling = meas.UcisdKModePairSamplingCfg(
+    sampling = meas.UcisdModePairSamplingCfg(
         chol_head_size=head,
         pair_sample_size=16,
         head_chol_batch_size=2,
@@ -522,7 +508,7 @@ def test_compact_ci_pair_sampling_matches_padded(head):
         values, vectors = np.linalg.eigh(
             ucisd_k.build_ucisd_kernel(d["ci2aa"], d["ci2ab"], d["ci2bb"])
         )
-        trial = ucisd_k_modes.make_ucisd_k_mode_trial_data(
+        trial = ucisd_modes.make_ucisd_mode_trial_data(
             dict(d, c1a=d["ci1a"], c1b=d["ci1b"], eigenvalues=values, modes=vectors.T),
             sys,
             mixed_precision=False,
@@ -554,8 +540,8 @@ def test_compact_mixed_precision_matches_padded(method):
             meas = ci_meas
             ctx = meas.build_meas_ctx(ham, trial)
         else:
-            trial = ptuccsd_thouless.make_ptuccsd_thouless_trial_data(_pt_data(d), sys)
+            trial = ptuccsd.make_ptuccsd_trial_data(_pt_data(d), sys)
             meas = pt_meas
-            ctx = meas.build_ptuccsd_thouless_meas_ctx(ham, trial)
+            ctx = meas.build_meas_ctx(ham, trial)
         values.append(jax.jit(meas.energy_kernel_rw_rh)(w, ham, ctx, trial))
     np.testing.assert_allclose(*values, rtol=2e-6, atol=2e-6)

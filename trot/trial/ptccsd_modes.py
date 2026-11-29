@@ -77,53 +77,6 @@ def _validate_modes(
 
 @tree_util.register_pytree_node_class
 @dataclass(frozen=True)
-class PtccsdModeTrial:
-    """First-order restricted PT-CCSD importance guide using raw-T2 modes."""
-
-    t1: jax.Array
-    eigenvalues: jax.Array
-    modes: jax.Array
-
-    def __post_init__(self) -> None:
-        if not hasattr(self.t1, "ndim"):
-            return
-        if self.t1.ndim != 2:
-            raise ValueError(f"t1 must have rank 2, got shape {self.t1.shape}.")
-        _validate_modes(
-            self.eigenvalues,
-            self.modes,
-            nocc=self.nocc,
-            nvir=self.nvir,
-        )
-
-    @property
-    def nocc(self) -> int:
-        return int(self.t1.shape[0])
-
-    @property
-    def nvir(self) -> int:
-        return int(self.t1.shape[1])
-
-    @property
-    def norb(self) -> int:
-        return self.nocc + self.nvir
-
-    @property
-    def mode_rank(self) -> int:
-        return int(self.eigenvalues.shape[0])
-
-    def tree_flatten(self):
-        return (self.t1, self.eigenvalues, self.modes), None
-
-    @classmethod
-    def tree_unflatten(cls, aux, children):
-        del aux
-        t1, eigenvalues, modes = children
-        return cls(t1=t1, eigenvalues=eigenvalues, modes=modes)
-
-
-@tree_util.register_pytree_node_class
-@dataclass(frozen=True)
 class PtccsdThoulessModeTrial:
     """Restricted Thouless reference plus compact raw-``T2`` modes.
 
@@ -179,33 +132,6 @@ class PtccsdThoulessModeTrial:
         return cls(mo_t=mo_t, eigenvalues=eigenvalues, modes=modes, nvir_t_outer=aux)
 
 
-def make_ptccsd_mode_trial_data(
-    data: dict,
-    *,
-    mixed_precision: bool = True,
-    mode_threshold: float | None = 0.0,
-    discarded_norm_target: float | None = None,
-    minimum_rank: int = 0,
-) -> PtccsdModeTrial:
-    t1 = jnp.asarray(data["t1"], dtype=jnp.float64)
-    if "eigenvalues" in data and "modes" in data:
-        eigenvalues = np.asarray(data["eigenvalues"], dtype=np.float64)
-        modes = np.asarray(data["modes"])
-    else:
-        eigenvalues, modes = decompose_t2_modes(
-            np.asarray(data["t2"]),
-            mode_threshold=mode_threshold,
-            discarded_norm_target=discarded_norm_target,
-            minimum_rank=minimum_rank,
-        )
-    mode_dtype = jnp.float32 if mixed_precision else jnp.float64
-    return PtccsdModeTrial(
-        t1=t1,
-        eigenvalues=jnp.asarray(eigenvalues, dtype=jnp.float64),
-        modes=jnp.asarray(modes, dtype=mode_dtype),
-    )
-
-
 def make_ptccsd_thouless_mode_trial_data(
     data: dict,
     *,
@@ -259,36 +185,10 @@ def make_ptccsd_thouless_mode_trial_data(
     )
 
 
-def get_rdm1_pt(trial_data: PtccsdModeTrial) -> jax.Array:
-    occ = jnp.arange(trial_data.norb) < trial_data.nocc
-    dm = jnp.diag(occ).astype(float)
-    return jnp.stack([dm, dm], axis=0)
-
-
 def get_rdm1_thouless(trial_data: PtccsdThoulessModeTrial) -> jax.Array:
     c = trial_data.mo_t
     dm = c @ jnp.linalg.solve(c.conj().T @ c, c.conj().T)
     return jnp.stack([dm, dm], axis=0)
-
-
-def greens_pt_r(walker: jax.Array, trial_data: PtccsdModeTrial) -> jax.Array:
-    wocc = walker[: trial_data.nocc, :]
-    return jnp.linalg.solve(wocc.T, walker.T)
-
-
-def hf_overlap_r(walker: jax.Array, trial_data: PtccsdModeTrial) -> jax.Array:
-    det0 = jnp.linalg.det(walker[: trial_data.nocc, :])
-    return det0 * det0
-
-
-def theta_pt_r(walker: jax.Array, trial_data: PtccsdModeTrial) -> jax.Array:
-    green_occ = greens_pt_r(walker, trial_data)[:, trial_data.nocc :]
-    theta1 = 2.0 * jnp.einsum("ia,ia->", trial_data.t1, green_occ, optimize="optimal")
-    return theta1 + mode_quadratic(trial_data, green_occ)
-
-
-def overlap_pt_r(walker: jax.Array, trial_data: PtccsdModeTrial) -> jax.Array:
-    return hf_overlap_r(walker, trial_data) * jnp.exp(theta_pt_r(walker, trial_data))
 
 
 def half_green_thouless_r(
@@ -352,12 +252,6 @@ def overlap_ptccsd_thouless_r(
 ) -> jax.Array:
     det_overlap, green_occ = _det_overlap_and_green_occ_thouless_r(walker, trial_data)
     return det_overlap * jnp.exp(mode_quadratic(trial_data, green_occ))
-
-
-def make_ptccsd_mode_trial_ops(sys: System) -> TrialOps:
-    if sys.nup != sys.ndn or sys.walker_kind.lower() != "restricted":
-        raise ValueError("PT-CCSD mode guide requires a closed-shell restricted walker.")
-    return TrialOps(overlap=overlap_pt_r, get_rdm1=get_rdm1_pt)
 
 
 def make_ptccsd_thouless_mode_trial_ops(

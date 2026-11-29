@@ -15,11 +15,7 @@ import pytest
 from trot.core.system import System
 from trot.ham.chol import HamChol
 from trot.meas import ptccsd_modes as meas
-from trot.meas.ptccsd_thouless import (
-    build_ptccsd_thouless_meas_ctx,
-    energy_pt_rw_rh as dense_energy,
-    force_bias_pt_rw_rh as dense_force_bias,
-)
+from trot.meas import ptccsd
 from trot.meas.pair_sampling import with_local_cholesky_sampling
 from trot.sharding import (
     plan_cholesky_layout,
@@ -34,10 +30,8 @@ from trot.trial.ptccsd_modes import (
     make_ptccsd_thouless_mode_trial_data,
     overlap_ptccsd_thouless_r,
 )
-from trot.trial.ptccsd_thouless import (
-    PtccsdThoulessTrial,
-    overlap_ptccsd_thouless_r as dense_overlap,
-)
+from trot.trial.ptccsd import PtccsdTrial
+from tests.helpers.pt_guide_reference import exponential_overlap, force_bias
 
 
 @pytest.fixture(scope="module")
@@ -56,7 +50,7 @@ def fno_case():
     padded = PtccsdThoulessModeTrial(
         compact.mo_t, compact.eigenvalues, jnp.pad(compact.modes, ((0, 0), (0, 0), (0, outer)))
     )
-    dense = PtccsdThoulessTrial(
+    dense = PtccsdTrial(
         compact.mo_t,
         jnp.asarray(np.pad(t2, ((0, 0), (0, outer), (0, 0), (0, outer)))),
     )
@@ -96,13 +90,14 @@ def test_compact_energy_overlap_and_force_bias_match_padded_oracles(
                                [0.08 - 0.04j, 0.9 - 0.15j]])
     dtype = jnp.float32 if mixed else jnp.float64
     compact = replace(case.compact, mo_t=mo, modes=case.compact.modes.astype(dtype))
-    padded = replace(case.padded, mo_t=mo, modes=case.padded.modes.astype(dtype))
     dense = replace(case.dense, mo_t=mo)
     ops = meas.make_ptccsd_thouless_mode_meas_ops(
         case.sys, memory_mode=memory_mode, mixed_precision=mixed, n_mode_chunks=3,
     )
     ctx = ops.build_meas_ctx(case.ham, compact)
-    dense_ctx = build_ptccsd_thouless_meas_ctx(case.ham, dense)
+    # The dense component kernel accepts the bra coefficients before transposition.
+    dense_bra = replace(dense, mo_t=mo.conj())
+    dense_ctx = ptccsd.build_meas_ctx(case.ham, dense_bra)
     evaluate = lambda fn, trial, context: jax.jit(
         jax.vmap(fn, in_axes=(0, None, None, None))
     )(case.walkers, case.ham, context, trial)
@@ -118,20 +113,15 @@ def test_compact_energy_overlap_and_force_bias_match_padded_oracles(
     with monkeypatch.context() as patch:
         patch.setattr(meas, gl_name, compact_gl)
         actual = evaluate(meas.components_pt_thouless_rw_rh, compact, ctx)
-    # The full-Green oracle still constructs the padded orbital-square correction.
-    expected = evaluate(meas._components_pt_thouless_rw_rh_full, padded, ctx)
+    expected = evaluate(ptccsd.energy_kernel_rw_rh, dense_bra, dense_ctx)
     np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance)
-    actual_energy = case.ham.h0 + actual[:, 1] + actual[:, 2] - actual[:, 0] * actual[:, 1]
-    np.testing.assert_allclose(
-        actual_energy, evaluate(dense_energy, dense, dense_ctx), rtol=tolerance, atol=tolerance,
-    )
     np.testing.assert_allclose(
         evaluate(meas.force_bias_pt_thouless_rw_rh, compact, ctx),
-        evaluate(dense_force_bias, dense, dense_ctx), rtol=tolerance, atol=tolerance,
+        jax.vmap(force_bias, in_axes=(0, None, None))(case.walkers, case.ham.chol, dense), rtol=tolerance, atol=tolerance,
     )
     np.testing.assert_allclose(
         jax.jit(jax.vmap(overlap_ptccsd_thouless_r, in_axes=(0, None)))(case.walkers, compact),
-        jax.vmap(dense_overlap, in_axes=(0, None))(case.walkers, dense),
+        jax.vmap(exponential_overlap, in_axes=(0, None))(case.walkers, dense),
         rtol=tolerance, atol=tolerance,
     )
 

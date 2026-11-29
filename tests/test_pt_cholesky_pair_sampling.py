@@ -20,7 +20,7 @@ from trot.meas import ptccsd_modes as rm, ptuccsd_modes as um
 from trot.meas.pair_sampling import (
     local_cholesky_component_head, local_cholesky_tail, with_local_cholesky_sampling,
 )
-from trot.meas.pt2ccsd import project_first_order_energy_terms
+from trot.meas.ptccsd import project_first_order_energy_terms
 from trot.sharding import plan_cholesky_layout, replicate, shard_cholesky_layout, shard_first_axis
 from trot.trial.ptccsd_modes import PtccsdThoulessModeTrial
 from trot.trial.ptuccsd_modes import PtuccsdThoulessModeTrial

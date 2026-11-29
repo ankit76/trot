@@ -3,10 +3,12 @@ from __future__ import annotations
 import copy
 import json
 import time
-from dataclasses import dataclass
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Tuple, TypeAlias, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, Tuple, TypeAlias, Union, cast
 
 import h5py
 import numpy as np
@@ -14,7 +16,11 @@ from numpy.typing import ArrayLike, NDArray
 
 print = partial(print, flush=True)
 
+from .cc_amplitudes import CcAmplitudes, connected_amplitudes, thouless_reference
 from .ham.chol import HamBasis
+
+if TYPE_CHECKING:
+    from .cisd_workflow import CcModeConfig, PreparedCisdModes
 
 # This file contains staging utilities to convert pyscf mf/cc objects
 # into serializable data classes representing Hamiltonian and trial
@@ -24,7 +30,7 @@ Array: TypeAlias = NDArray[Any]
 TrialFrozen: TypeAlias = int | NDArray | tuple[NDArray, NDArray]
 
 # to keep track of format versions when loading/saving staged inputs
-STAGE_FORMAT_VERSION = 1
+STAGE_FORMAT_VERSION = 2
 
 
 def _stage_begin(message: str) -> float:
@@ -496,7 +502,7 @@ class TrialInput:
     """trial inputs used to construct an afqmc trial object"""
 
     kind: str  # "slater", "cisd", "ucisd"
-    data: Dict[str, Array]
+    data: Mapping[str, Array]
     frozen: TrialFrozen
     source_kind: str  # "mf" or "cc"
 
@@ -506,6 +512,21 @@ class StagedInputs:
     ham: HamInput
     trial: TrialInput
     meta: Dict[str, Any]
+    source_path: Path | None = field(default=None, repr=False, compare=False)
+    prepared_modes: dict[str, PreparedCisdModes] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    original_trial: TrialInput | None = field(default=None, repr=False, compare=False)
+
+    def raw_trial(self) -> TrialInput:
+        if "modes" not in self.trial.data:
+            return self.trial
+        if self.original_trial is not None:
+            return self.original_trial
+        if self.source_path is None:
+            raise ValueError("This staged representation needs its original amplitude archive.")
+        return load_trial(self.source_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,6 +806,12 @@ def stage(
     ham: HamInput | None = None,
     trial: TrialInput | None = None,
     derived_trial_key: str | None = None,
+    guide: str | None = None,
+    guide_modes: CcModeConfig | None = None,
+    estimator_modes: CcModeConfig | None = None,
+    estimator: str = "ptccsd",
+    compression: float | None = None,
+    pair_sampling: bool | None = None,
 ) -> StagedInputs:
     """
     Stage inputs from a pyscf mf or cc object.
@@ -824,14 +851,47 @@ def stage(
             Optionally provide TrialInput. If None, will be staged from obj.
         derived_trial_key:
             Optional derived representation to load when an existing cache is
-            reused.  Fresh staging always constructs and writes the raw trial.
+            reused. Fresh staging always retains the original amplitudes.
+        guide:
+            Guide to be constructed by the job. A cached HF guide needs only its orbitals.
+        guide_modes, estimator_modes:
+            Independent, optional CISD guide and estimator mode selections. Prepared
+            representations share the archive with the connected CC amplitudes.
+        estimator:
+            Family to factor for estimator_modes ("ptccsd" or "cisd").
+        compression:
+            Common relative discarded-norm tolerance for eligible CC roles. Positive
+            values enable tuned pair sampling by default. Zero selects dense amplitudes.
+        pair_sampling:
+            Override pair sampling independently. The archive records this choice
+            and the compression settings for later runs.
 
     Returns:
         StagedInputs containing HamInput, TrialInput, and metadata.
     """
     cache_path = Path(cache).expanduser().resolve() if cache is not None else None
+    selections = dict(
+        guide=guide, guide_modes=guide_modes, estimator_modes=estimator_modes, estimator=estimator,
+        compression=compression, pair_sampling=pair_sampling,
+    )
     if cache_path is not None and cache_path.exists() and not overwrite:
-        return load(cache_path, derived_trial_key=derived_trial_key)
+        return _load_selected(cache_path, derived_trial_key, **selections, persist=True)
+    if isinstance(obj, (str, Path)):
+        source = Path(obj).expanduser().resolve()
+        if cache_path is None or cache_path == source:
+            return _load_selected(source, derived_trial_key, **selections, persist=True)
+        staged = _load_selected(source, derived_trial_key, **selections, persist=False)
+        dump(staged, cache_path)
+        return replace(staged, source_path=cache_path)
+    if isinstance(obj, StagedInputs):
+        staged = _prepare_stage_modes(
+            obj, **selections, verbose=verbose,
+            persist=cache_path is None or obj.source_path == cache_path,
+        )
+        if cache_path is not None:
+            dump(staged, cache_path)
+            staged = replace(staged, source_path=cache_path)
+        return staged
 
     t0 = time.time()
 
@@ -873,15 +933,59 @@ def stage(
     }
 
     staged = StagedInputs(ham=ham, trial=trial, meta=meta)
+    staged = _prepare_stage_modes(staged, **selections, verbose=verbose)
 
     if cache_path is not None:
         dump(staged, cache_path)
+        staged = replace(staged, source_path=cache_path)
 
     if verbose:
         dt = time.time() - t0
         print(f"[stage] done in {dt:.2f}s | norb={ham.norb} nchol={ham.chol.shape[0]}")
 
     return staged
+
+
+def _saved_cc_options(source):
+    if isinstance(source, StagedInputs):
+        return source.meta.get("cc_options")
+    if isinstance(source, (str, Path)):
+        with h5py.File(Path(source).expanduser(), "r") as handle:
+            return json.loads(handle.attrs["meta_json"]).get("cc_options")
+    return None
+
+
+def _write_cc_options(path, options):
+    """Update the run defaults after all requested mode records are available."""
+    with h5py.File(path, "r+") as handle:
+        meta = json.loads(handle.attrs["meta_json"])
+        meta["cc_options"] = options
+        handle.attrs["meta_json"] = json.dumps(meta)
+
+
+def _with_cc_options(staged, policy, *, persist):
+    defaults = policy.metadata()
+    if defaults is None:
+        return staged
+    if persist and staged.source_path is not None and defaults != _saved_cc_options(staged.source_path):
+        _write_cc_options(staged.source_path, defaults)
+    if defaults == staged.meta.get("cc_options"):
+        return staged
+    return replace(staged, meta=dict(staged.meta, cc_options=defaults))
+
+
+def _prepare_stage_modes(staged, *, guide, estimator, verbose, persist=True, **options):
+    from .cisd_workflow import _CcOptions, selected_modes
+
+    policy = _CcOptions.resolve(_saved_cc_options(staged), guide=guide, estimator=estimator, **options)
+    selections = policy.selections(guide, estimator)
+    if selections["guide_modes"] is not None or selections["estimator_modes"] is not None:
+        selected = selected_modes(staged, **selections, verbose=verbose, persist=persist)
+        staged = replace(
+            staged,
+            prepared_modes={**staged.prepared_modes, **{m.cache_key: m for m in selected.values()}},
+        )
+    return _with_cc_options(staged, policy, persist=persist)
 
 
 def dump(staged: StagedInputs, path: Union[str, Path]) -> None:
@@ -894,7 +998,12 @@ def dump(staged: StagedInputs, path: Union[str, Path]) -> None:
     """
     p = Path(path).expanduser().resolve()
     t_dump = _stage_begin(f"writing staged inputs to {p}")
-    _dump_h5(staged, p)
+    temporary = p.with_name(f".{p.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _dump_h5(staged, temporary)
+        temporary.replace(p)
+    finally:
+        temporary.unlink(missing_ok=True)
     _stage_end(t_dump, "staged inputs written")
 
 
@@ -902,6 +1011,12 @@ def load(
     path: Union[str, Path],
     *,
     derived_trial_key: str | None = None,
+    guide: str | None = None,
+    guide_modes: CcModeConfig | None = None,
+    estimator_modes: CcModeConfig | None = None,
+    estimator: str = "ptccsd",
+    compression: float | None = None,
+    pair_sampling: bool | None = None,
 ) -> StagedInputs:
     """
     Load staged inputs from a single file written by dump().
@@ -917,8 +1032,40 @@ def load(
         StagedInputs
     """
     p = Path(path).expanduser().resolve()
+    return _load_selected(
+        p,
+        derived_trial_key,
+        guide=guide,
+        guide_modes=guide_modes,
+        estimator_modes=estimator_modes,
+        estimator=estimator,
+        compression=compression,
+        pair_sampling=pair_sampling,
+        persist=False,
+    )
+
+
+def _load_selected(p, derived_trial_key, *, guide, estimator, persist, **options):
+    from .cisd_workflow import _CcOptions, selected_modes
+
     t_load = _stage_begin(f"loading staged inputs from {p}")
-    staged = _load_h5(p, derived_trial_key=derived_trial_key)
+    saved = _saved_cc_options(p)
+    policy = _CcOptions.resolve(
+        saved if derived_trial_key is None else None, guide=guide, estimator=estimator, **options
+    )
+    selections = policy.selections(guide, estimator)
+    guide_modes, estimator_modes = selections["guide_modes"], selections["estimator_modes"]
+    prepared = {}
+    if guide_modes is not None or estimator_modes is not None:
+        selected = selected_modes(p, **selections, persist=persist)
+        prepared = {m.cache_key: m for m in selected.values()}
+        if derived_trial_key is None and guide_modes is not None:
+            derived_trial_key = selected["cisd", guide_modes].cache_key
+        elif derived_trial_key is None and guide == "hf" and estimator_modes is not None:
+            # Both PT and CISD mode records carry the orbitals required for HF.
+            derived_trial_key = selected[estimator, estimator_modes].cache_key
+    staged = _load_h5(p, derived_trial_key=derived_trial_key, prepared_modes=prepared)
+    staged = _with_cc_options(staged, policy, persist=persist)
     _stage_end(
         t_load,
         "staged inputs loaded",
@@ -1146,8 +1293,6 @@ def _stage_trial_input(obj: StagedMfOrCc) -> TrialInput:
             stage_tr_fun = _stage_ucisd_input
         case "gccsd":
             stage_tr_fun = _stage_gcisd_input
-        case "pt2ccsd":
-            stage_tr_fun = _stage_pt2ccsd_input
         case _:
             raise ValueError(f"Unreachable: '{obj.kind}'.")
 
@@ -1244,16 +1389,14 @@ def _stage_cisd_input(obj: StagedMfOrCc) -> TrialInput:
             t1_shape=(int(t1_arr.shape[0]), int(t1_arr.shape[1])),
         )
 
-    ci2 = t2_arr + np.einsum("ia,jb->ijab", t1_arr, t1_arr)
-    ci2 = ci2.transpose(0, 2, 1, 3)  # (i,a,j,b) -> (i,j,a,b)
-    ci1 = t1_arr
-
-    data = {
-        "ci1": ci1,
-        "ci2": ci2,
-        "nocc_t_core": np.array(nocc_t_core, dtype=np.int64),
-        "nvir_t_outer": np.array(nvir_t_outer, dtype=np.int64),
-    }
+    data = CcAmplitudes(
+        {
+            "t1": t1_arr,
+            "t2": t2_arr.transpose(0, 2, 1, 3),
+            "nocc_t_core": np.array(nocc_t_core, dtype=np.int64),
+            "nvir_t_outer": np.array(nvir_t_outer, dtype=np.int64),
+        }
+    )
     return TrialInput(
         kind="cisd",
         data=data,
@@ -1269,31 +1412,18 @@ def _stage_ucisd_input(obj: StagedMfOrCc) -> TrialInput:
     t1a, t1b = obj.t1
     t2aa, t2ab, t2bb = obj.t2
 
-    ci2aa = np.asarray(t2aa) + 2.0 * np.einsum("ia,jb->ijab", np.asarray(t1a), np.asarray(t1a))
-    ci2aa = 0.5 * (ci2aa - ci2aa.transpose(0, 1, 3, 2))
-    ci2aa = ci2aa.transpose(0, 2, 1, 3)
-
-    ci2bb = np.asarray(t2bb) + 2.0 * np.einsum("ia,jb->ijab", np.asarray(t1b), np.asarray(t1b))
-    ci2bb = 0.5 * (ci2bb - ci2bb.transpose(0, 1, 3, 2))
-    ci2bb = ci2bb.transpose(0, 2, 1, 3)
-
-    ci2ab = np.asarray(t2ab) + np.einsum("ia,jb->ijab", np.asarray(t1a), np.asarray(t1b))
-    ci2ab = ci2ab.transpose(0, 2, 1, 3)
-
-    _uhf_input = _stage_mf_input(obj)
-    moa = _uhf_input.data["mo_a"]
-    mob = _uhf_input.data["mo_b"]
-
-    data = {
-        "mo_coeff_a": np.asarray(moa),
-        "mo_coeff_b": np.asarray(mob),
-        "ci1a": np.asarray(t1a),
-        "ci1b": np.asarray(t1b),
-        "ci2aa": np.asarray(ci2aa),
-        "ci2ab": np.asarray(ci2ab),
-        "ci2bb": np.asarray(ci2bb),
-    }
-
+    orbitals = _stage_mf_input(obj).data
+    data = CcAmplitudes(
+        {
+            "mo_coeff_a": orbitals["mo_a"],
+            "mo_coeff_b": orbitals["mo_b"],
+            "t1a": np.asarray(t1a),
+            "t1b": np.asarray(t1b),
+            "t2aa": np.asarray(t2aa).transpose(0, 2, 1, 3),
+            "t2ab": np.asarray(t2ab).transpose(0, 2, 1, 3),
+            "t2bb": np.asarray(t2bb).transpose(0, 2, 1, 3),
+        }
+    )
     return TrialInput(
         kind="ucisd",
         data=data,
@@ -1329,71 +1459,23 @@ def _stage_gcisd_input(obj: StagedMfOrCc) -> TrialInput:
     )
 
 
-def _stage_pt2ccsd_input(obj):
-    # TODO obj.kind is frozen... figure out how to assign more flexible trial
-    # if obj.kind != "pt2ccsd":
-    #     raise ValueError(f"Unreachable: '{obj.kind}'.")
-
-    t1 = obj.t1
-    t2 = obj.t2
-    nocc, nvir = t1.shape
-    norb = nocc + nvir
-
-    t1 = np.asarray(t1)
-    t2 = np.asarray(t2)
-    t2 = t2.transpose(0, 2, 1, 3)  # (i,j,a,b) -> (i,a,j,b)
-
-    def _thouless(init_slater, t1):
-        # Thouless transformation: |psi'> = exp(t1_ia a+ i)|psi>
-        # init slater: mo_coeff of psi (in mo basis)
-        # return mo_coeff of psi' (in mo basis)
-        norb, nvir = t1.shape
-        norb = nocc + nvir
-        exp_t1 = np.eye(norb, dtype=np.float64)
-        exp_t1[:nocc, nocc:] = t1
-        # exp_t1 = jsp.linalg.expm(t1_full)
-        return exp_t1.T @ init_slater
-
-    mo_coeff = np.eye(norb, dtype=np.float64)[:, :nocc]
-    mo_t = _thouless(mo_coeff, t1)
-
-    data = {"mo_t": mo_t, "t2": t2}
-    return TrialInput(
-        kind="pt2ccsd",
-        data=data,
-        frozen=obj.trial_frozen,
-        source_kind=obj.source,
-    )
+def _stage_pt2ccsd_input(obj: StagedMfOrCc) -> TrialInput:
+    """Compatibility input for the low-level restricted PT2 kernels."""
+    trial = _stage_cisd_input(obj)
+    cc = connected_amplitudes(trial)
+    mo_t = thouless_reference(cc["t1"], int(cc["nocc_t_core"]), int(cc["nvir_t_outer"]))
+    return replace(trial, kind="pt2ccsd", data={"mo_t": mo_t, "t2": cc["t2"]})
 
 
 def _stage_pt2uccsd_input(obj: StagedMfOrCc) -> TrialInput:
-    """Stage a PySCF UCCSD object for the spin-resolved PT2 estimator.
-
-    The AFQMC Hamiltonian is expressed in the alpha UHF MO basis.  The beta
-    orbital rotation therefore accompanies the spin-resolved amplitudes, while
-    the singles are absorbed into separate alpha and beta Thouless references
-    when the trial data are constructed.
-    """
-    if obj.kind != "uccsd":
-        raise ValueError(f"PT2-UCCSD staging requires a UCCSD object, got {obj.kind!r}.")
-
-    t1a, t1b = obj.t1
-    t2aa, t2ab, t2bb = obj.t2
-    uhf_input = _stage_mf_input(obj)
-    data = {
-        "t1a": np.asarray(t1a),
-        "t1b": np.asarray(t1b),
-        "t2aa": np.asarray(t2aa),
-        "t2ab": np.asarray(t2ab),
-        "t2bb": np.asarray(t2bb),
-        "mo_coeff_b": np.asarray(uhf_input.data["mo_b"]),
-    }
-    return TrialInput(
-        kind="pt2uccsd",
-        data=data,
-        frozen=obj.trial_frozen,
-        source_kind=obj.source,
-    )
+    """Compatibility input for PT2-UCCSD callers expecting PySCF doubles order."""
+    trial = _stage_ucisd_input(obj)
+    cc = connected_amplitudes(trial)
+    data = {key: cc[key] for key in ("t1a", "t1b", "mo_coeff_b")}
+    for block in ("aa", "ab", "bb"):
+        name = "t2" + block
+        data[name] = cc[name].transpose(0, 2, 1, 3)
+    return replace(trial, kind="pt2uccsd", data=data)
 
 
 # ---------------------------------------------------------------------------
@@ -1437,9 +1519,13 @@ def stage_from_ccpy(
 
 
 def _dump_h5(staged: StagedInputs, path: Path) -> None:
+    trial = staged.raw_trial()
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as f:
-        f.attrs["meta_json"] = json.dumps(staged.meta)
+        meta = {k: v for k, v in staged.meta.items() if k != "trial_representation"}
+        if isinstance(meta.get("frozen"), np.ndarray):
+            meta["frozen"] = _freeze_meta_value(meta["frozen"])
+        f.attrs["meta_json"] = json.dumps(meta)
 
         gham = f.create_group("ham")
         gham.create_dataset("h0", data=np.array(staged.ham.h0))
@@ -1453,12 +1539,22 @@ def _dump_h5(staged: StagedInputs, path: Path) -> None:
         gham.attrs["basis"] = staged.ham.basis
 
         gtr = f.create_group("trial")
-        gtr.attrs["kind"] = staged.trial.kind
-        _dump_frozen(gtr, staged.trial.frozen)
-        gtr.attrs["source_kind"] = staged.trial.source_kind
+        gtr.attrs["kind"] = trial.kind
+        _dump_frozen(gtr, trial.frozen)
+        gtr.attrs["source_kind"] = trial.source_kind
         gdata = gtr.create_group("data")
-        for k, v in staged.trial.data.items():
+        data = trial.data
+        if isinstance(data, CcAmplitudes):
+            gtr.attrs["amplitudes"] = "connected_iajb"
+            data = data.connected
+        for k, v in data.items():
             gdata.create_dataset(k, data=np.asarray(v))
+        if staged.prepared_modes:
+            from .cisd_workflow import _write_mode_group
+
+            derived = gtr.create_group("derived")
+            for key, prepared in staged.prepared_modes.items():
+                _write_mode_group(derived.create_group(key), prepared)
 
 
 def _to_json_str(x: Any) -> str:
@@ -1475,6 +1571,7 @@ def _load_h5(
     path: Path,
     *,
     derived_trial_key: str | None = None,
+    prepared_modes: dict | None = None,
 ) -> StagedInputs:
     with h5py.File(path, "r") as f:
         meta = json.loads(_to_json_str(f.attrs["meta_json"]))
@@ -1487,7 +1584,7 @@ def _load_h5(
             h0=float(np.array(gham["h0"]).item()),
             h1=np.array(gham["h1"]),
             chol=np.array(gham["chol"]),
-            nelec=(int(np.array(gham["nelec"])[0]), int(np.array(gham["nelec"])[1])),
+            nelec=tuple(map(int, gham["nelec"][:])),
             norb=int(gham.attrs["norb"]),
             chol_cut=float(gham.attrs["chol_cut"]),
             frozen=_load_frozen(gham),
@@ -1499,33 +1596,45 @@ def _load_h5(
         )
 
         t_trial = _stage_begin("reading trial input from cache")
-        gtr: Any = f["trial"]
-        if derived_trial_key is None:
-            gdata = gtr["data"]
-        else:
-            derived_path = f"derived/{derived_trial_key}"
-            if derived_path not in gtr:
-                available = tuple(sorted(gtr.get("derived", {}).keys()))
-                raise KeyError(
-                    f"derived trial representation {derived_trial_key!r} is not present; "
-                    f"available={available}."
-                )
-            derived_group = gtr[derived_path]
-            gdata = derived_group["data"]
-            meta = dict(meta)
-            meta["trial_representation"] = json.loads(
-                _to_json_str(derived_group.attrs["metadata_json"])
-            )
-        trial_data = {k: np.array(gdata[k]) for k in gdata.keys()}
-        trial = TrialInput(
-            kind=str(gtr.attrs["kind"]),
-            data=trial_data,
-            frozen=_load_frozen(gtr),
-            source_kind=str(gtr.attrs["source_kind"]),
-        )
+        selected = (prepared_modes or {}).get(derived_trial_key)
+        trial, representation = _read_trial(f["trial"], derived_trial_key, prepared=selected)
+        if representation is not None:
+            meta["trial_representation"] = representation
         _stage_end(t_trial, "trial input loaded", details=f"kind={trial.kind}")
 
-        return StagedInputs(ham=ham, trial=trial, meta=meta)
+        return StagedInputs(ham, trial, meta, source_path=path, prepared_modes=prepared_modes or {})
+
+
+def _read_trial(group, key=None, *, prepared=None, orbitals_only=False):
+    representation = None
+    if prepared is not None:
+        data, representation = prepared.data, prepared.metadata
+    else:
+        if key is None:
+            datasets = group["data"]
+        else:
+            derived = group[f"derived/{key}"]
+            datasets = derived["data"]
+            representation = json.loads(_to_json_str(derived.attrs["metadata_json"]))
+        data = {
+            name: np.asarray(value)
+            for name, value in datasets.items()
+            if not orbitals_only or name.startswith("mo")
+        }
+        if key is None and group.attrs.get("amplitudes") == "connected_iajb":
+            data = CcAmplitudes(data)
+    return TrialInput(
+        kind=str(group.attrs["kind"]),
+        data=data,
+        frozen=_load_frozen(group),
+        source_kind=str(group.attrs["source_kind"]),
+    ), representation
+
+
+def load_trial(path: str | Path) -> TrialInput:
+    """Read the original amplitudes and orbital rotations without loading the Hamiltonian."""
+    with h5py.File(path, "r") as handle:
+        return _read_trial(handle["trial"])[0]
 
 
 def build_ham_lno(

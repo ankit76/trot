@@ -1,3 +1,5 @@
+"""Thouless reference and connected doubles for the dense PT-UCCSD estimator."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,13 +8,12 @@ import jax
 import jax.numpy as jnp
 from jax import tree_util
 
-from ..core.ops import TrialOps
 from ..core.system import System
 
 
 @tree_util.register_pytree_node_class
 @dataclass(frozen=True)
-class PtuccsdThoulessTrial:
+class PtuccsdTrial:
     """Unrestricted first-order PT-UCCSD trial with T1 in the reference.
 
     ``mo_t_a`` is the alpha occupied Thouless determinant in the alpha MO
@@ -128,7 +129,7 @@ def _projector(coeff: jax.Array) -> jax.Array:
     return coeff @ jnp.linalg.solve(metric, coeff.conj().T)
 
 
-def get_rdm1(trial_data: PtuccsdThoulessTrial) -> jax.Array:
+def get_rdm1(trial_data: PtuccsdTrial) -> jax.Array:
     dm_a = _projector(trial_data.mo_t_a)
     beta_occ_alpha_basis = trial_data.mo_coeff_b @ trial_data.mo_t_b
     dm_b = _projector(beta_occ_alpha_basis)
@@ -146,7 +147,7 @@ def _spin_green(walker: jax.Array, mo_t: jax.Array) -> jax.Array:
 
 def greens_unrestricted(
     walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array]:
     walker_a, walker_b = walker
     walker_b_beta = trial_data.mo_coeff_b.conj().T @ walker_b
@@ -164,7 +165,7 @@ def greenp_from_green(green: jax.Array, nocc: int, nvir: int | None = None) -> j
 def theta_t2_from_greens(
     green_a: jax.Array,
     green_b: jax.Array,
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
     noa, nob = trial_data.nocc
     green_occ_a = green_a[:noa, noa : noa + trial_data.nvir[0]]
@@ -183,7 +184,7 @@ def theta_t2_from_greens(
 
 def theta_t2_u(
     walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
     green_a, green_b = greens_unrestricted(walker, trial_data)
     return theta_t2_from_greens(green_a, green_b, trial_data)
@@ -191,7 +192,7 @@ def theta_t2_u(
 
 def reference_overlap_u(
     walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
     walker_a, walker_b = walker
     walker_b_beta = trial_data.mo_coeff_b.conj().T @ walker_b
@@ -200,16 +201,9 @@ def reference_overlap_u(
     return jnp.linalg.det(overlap_a) * jnp.linalg.det(overlap_b)
 
 
-def overlap_u(
-    walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
-) -> jax.Array:
-    return reference_overlap_u(walker, trial_data) * jnp.exp(theta_t2_u(walker, trial_data))
-
-
 def _split_restricted_walker(
     walker: jax.Array,
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array]:
     noa, nob = trial_data.nocc
     if walker.shape[1] < max(noa, nob):
@@ -220,34 +214,14 @@ def _split_restricted_walker(
     return walker[:, :noa], walker[:, :nob]
 
 
-def reference_overlap_r(walker: jax.Array, trial_data: PtuccsdThoulessTrial) -> jax.Array:
+def reference_overlap_r(walker: jax.Array, trial_data: PtuccsdTrial) -> jax.Array:
     return reference_overlap_u(_split_restricted_walker(walker, trial_data), trial_data)
 
 
-def overlap_r(walker: jax.Array, trial_data: PtuccsdThoulessTrial) -> jax.Array:
-    return overlap_u(_split_restricted_walker(walker, trial_data), trial_data)
-
-
-def make_ptuccsd_thouless_trial_ops(sys: System) -> TrialOps:
-    walker_kind = sys.walker_kind.lower()
-    if walker_kind == "restricted":
-        if sys.nup < sys.ndn:
-            raise ValueError("Restricted PT2-UCCSD trials require nup >= ndn.")
-        overlap_fn = overlap_r
-    elif walker_kind == "unrestricted":
-        overlap_fn = overlap_u
-    else:
-        raise ValueError(
-            "PT-UCCSD Thouless trial supports restricted/unrestricted walkers, "
-            f"got: {sys.walker_kind}"
-        )
-    return TrialOps(overlap=overlap_fn, get_rdm1=get_rdm1)
-
-
-def make_ptuccsd_thouless_trial_data(
+def make_ptuccsd_trial_data(
     data: dict,
     sys: System | None = None,
-) -> PtuccsdThoulessTrial:
+) -> PtuccsdTrial:
     layout = str(data.get("t2_layout", "pyscf")).lower()
     if layout in {"pyscf", "ijab"}:
         t2aa = _t2_from_pyscf_layout(data["t2aa"])
@@ -277,7 +251,7 @@ def make_ptuccsd_thouless_trial_data(
         else thouless_mo_from_t1(jnp.asarray(data["t1b"]), norb)
     )
 
-    trial_data = PtuccsdThoulessTrial(
+    trial_data = PtuccsdTrial(
         mo_t_a=mo_t_a,
         mo_t_b=mo_t_b,
         mo_coeff_b=jnp.asarray(mo_coeff_b_raw),
@@ -299,18 +273,26 @@ def make_ptuccsd_thouless_trial_data(
     return trial_data
 
 
+# Historical names for the projected trial.
+Pt2uccsdTrial = PtuccsdTrial
+make_pt2uccsd_trial_data = make_ptuccsd_trial_data
+PtuccsdThoulessTrial = PtuccsdTrial
+make_ptuccsd_thouless_trial_data = make_ptuccsd_trial_data
+
+
 __all__ = [
-    "PtuccsdThoulessTrial",
+    "PtuccsdTrial",
     "get_rdm1",
     "greenp_from_green",
     "greens_unrestricted",
-    "make_ptuccsd_thouless_trial_data",
-    "make_ptuccsd_thouless_trial_ops",
-    "overlap_r",
-    "overlap_u",
+    "make_ptuccsd_trial_data",
     "reference_overlap_r",
     "reference_overlap_u",
     "theta_t2_from_greens",
     "theta_t2_u",
     "thouless_mo_from_t1",
+    "Pt2uccsdTrial",
+    "make_pt2uccsd_trial_data",
+    "PtuccsdThoulessTrial",
+    "make_ptuccsd_thouless_trial_data",
 ]

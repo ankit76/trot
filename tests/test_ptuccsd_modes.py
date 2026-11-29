@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from types import SimpleNamespace
-
 from trot import config
 
 config.configure_once(use_gpu=False)
@@ -12,15 +9,20 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.helpers.pt_guide_reference import ucc_exponential_overlap, ucc_force_bias
+from tests.helpers.pt_mode_cases import (
+    TrialCases,
+    make_unrestricted_case,
+    restricted_walker_population,
+    same_spin_tensor,
+)
 from trot import driver, testing
-from trot.core.ops import BlockComponentEstimate, k_energy, k_force_bias
+from trot.core.ops import k_energy, k_force_bias
 from trot.core.system import System
-from trot.ham.chol import HamChol
 from trot.meas.auto import make_auto_meas_ops
 from trot.meas.ptuccsd_modes import (
     PtuccsdModeMeasCfg,
     PtuccsdModePairSamplingCfg,
-    PtuccsdModePairTuningCfg,
     _energy_components_uw_rh_reference,
     _force_bias_kernel_rw_rh_full,
     _force_bias_kernel_uw_rh_full,
@@ -43,18 +45,14 @@ from trot.meas.ptuccsd_modes import (
     make_ptuccsd_mode_force_bias_ops,
     make_ptuccsd_mode_meas_ops,
     pair_sampled_ptuccsd_block_components,
-    select_ptuccsd_mode_pair_sampling,
-    stream_ptuccsd_mode_population_statistics,
 )
-from trot.meas.ptuccsd_thouless import (
-    PtuccsdThoulessMeasCfg,
-    build_ptuccsd_thouless_meas_ctx,
-    components_ptuccsd_thouless_rw_rh,
-    components_ptuccsd_thouless_uw_rh,
+from trot.meas.ptuccsd import (
+    PtuccsdMeasCfg,
+    build_meas_ctx,
+    components_rw_rh,
+    components_uw_rh,
     energy_kernel_rw_rh as dense_energy_rw,
     energy_kernel_uw_rh as dense_energy_uw,
-    force_bias_kernel_rw_rh as dense_force_bias_rw,
-    force_bias_kernel_uw_rh as dense_force_bias_uw,
 )
 from trot.prop.blocks import block
 from trot.prop.afqmc import make_prop_ops
@@ -62,7 +60,6 @@ from trot.prop.types import QmcParams
 from trot.trial.ptuccsd_modes import (
     PtuccsdThoulessModeTrial,
     factorize_t2_modes,
-    factorize_ucisd_and_t2_modes_common_rank,
     get_rdm1 as mode_rdm1,
     greens_unrestricted as mode_greens_unrestricted,
     make_ptuccsd_thouless_mode_trial_data,
@@ -76,130 +73,33 @@ from trot.trial.ptuccsd_modes import (
     reference_overlap_u as mode_reference_overlap_u,
     theta_t2_u as mode_theta_t2_u,
 )
-from trot.trial.ptuccsd_thouless import (
-    PtuccsdThoulessTrial,
+from trot.trial.ptuccsd import (
+    PtuccsdTrial,
     get_rdm1 as dense_rdm1,
-    overlap_r as dense_overlap_r,
-    overlap_u as dense_overlap_u,
     reference_overlap_r as dense_reference_overlap_r,
     reference_overlap_u as dense_reference_overlap_u,
     theta_t2_u as dense_theta_t2_u,
 )
-from trot.trial.ucisd_k_modes import factorize_ucisd_k_blocks
-
-
-def _same_spin_tensor(
-    rng: np.random.Generator,
-    nocc: int,
-    nvir: int,
-) -> np.ndarray:
-    raw = rng.standard_normal((nocc, nvir, nocc, nvir))
-    return 0.25 * (
-        raw
-        - raw.transpose(2, 1, 0, 3)
-        - raw.transpose(0, 3, 2, 1)
-        + raw.transpose(2, 3, 0, 1)
-    )
-
-
-@dataclass(frozen=True)
-class TrialCases:
-    dense: PtuccsdThoulessTrial
-    mode: PtuccsdThoulessModeTrial
-    kernel: np.ndarray
-    walker_r: jax.Array
-    ham: HamChol
 
 
 @pytest.fixture(scope="module")
-def trial_cases() -> TrialCases:
-    rng = np.random.default_rng(2501)
-    norb, noa, nob = 6, 3, 2
-    nva, nvb = norb - noa, norb - nob
-    mo_t_a = np.vstack([np.eye(noa), 0.06 * rng.standard_normal((nva, noa))])
-    mo_t_b = np.vstack([np.eye(nob), 0.06 * rng.standard_normal((nvb, nob))])
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.12 * rng.standard_normal((norb, norb))
-    )
-    t2aa = 0.03 * _same_spin_tensor(rng, noa, nva)
-    t2ab = 0.03 * rng.standard_normal((noa, nva, nob, nvb))
-    t2bb = 0.03 * _same_spin_tensor(rng, nob, nvb)
-    factorization = factorize_t2_modes(
-        t2aa,
-        t2ab,
-        t2bb,
-        mode_threshold=0.0,
-        solver="dense",
-    )
-    dense = PtuccsdThoulessTrial(
-        mo_t_a=jnp.asarray(mo_t_a),
-        mo_t_b=jnp.asarray(mo_t_b),
-        mo_coeff_b=jnp.asarray(beta_rotation),
-        t2aa=jnp.asarray(t2aa),
-        t2ab=jnp.asarray(t2ab),
-        t2bb=jnp.asarray(t2bb),
-    )
-    mode = PtuccsdThoulessModeTrial(
-        mo_t_a=dense.mo_t_a,
-        mo_t_b=dense.mo_t_b,
-        mo_coeff_b=dense.mo_coeff_b,
-        eigenvalues=jnp.asarray(factorization.eigenvalues),
-        modes=jnp.asarray(factorization.modes),
-    )
-    da = noa * nva
-    db = nob * nvb
-    kernel = np.empty((da + db, da + db))
-    kernel[:da, :da] = t2aa.reshape(da, da)
-    kernel[:da, da:] = t2ab.reshape(da, db)
-    kernel[da:, :da] = t2ab.reshape(da, db).T
-    kernel[da:, da:] = t2bb.reshape(db, db)
-    walker_r = jnp.asarray(
-        np.eye(norb, noa)
-        + 0.11 * rng.standard_normal((norb, noa))
-        + 0.05j * rng.standard_normal((norb, noa))
-    )
-    h1 = rng.standard_normal((norb, norb))
-    h1 = 0.5 * (h1 + h1.T)
-    chol = rng.standard_normal((7, norb, norb))
-    chol = 0.5 * (chol + chol.transpose(0, 2, 1))
-    ham = HamChol(
-        h0=jnp.asarray(0.31),
-        h1=jnp.asarray(h1),
-        chol=jnp.asarray(chol),
-        basis="restricted",
-    )
-    return TrialCases(
-        dense=dense,
-        mode=mode,
-        kernel=kernel,
-        walker_r=walker_r,
-        ham=ham,
-    )
+def trial_cases():
+    return make_unrestricted_case()
 
 
-def _dense_from_modes(trial: PtuccsdThoulessModeTrial) -> PtuccsdThoulessTrial:
+def _dense_from_modes(trial: PtuccsdThoulessModeTrial) -> PtuccsdTrial:
     modes = np.asarray(trial.modes)
     kernel = (modes.T * np.asarray(trial.eigenvalues)) @ modes
     da, db = trial.pair_dim
     noa, nob = trial.nocc
     nva, nvb = trial.nvir
-    return PtuccsdThoulessTrial(
+    return PtuccsdTrial(
         mo_t_a=trial.mo_t_a,
         mo_t_b=trial.mo_t_b,
         mo_coeff_b=trial.mo_coeff_b,
         t2aa=jnp.asarray(kernel[:da, :da].reshape(noa, nva, noa, nva)),
         t2ab=jnp.asarray(kernel[:da, da:].reshape(noa, nva, nob, nvb)),
         t2bb=jnp.asarray(kernel[da:, da:].reshape(nob, nvb, nob, nvb)),
-    )
-
-
-def _restricted_walker_population(case: TrialCases) -> jax.Array:
-    return jnp.stack(
-        (
-            case.walker_r,
-            case.walker_r + 0.01j * jnp.roll(case.walker_r, 1, axis=0),
-            case.walker_r - 0.015 * jnp.roll(case.walker_r, 2, axis=0),
-        )
     )
 
 
@@ -376,7 +276,7 @@ def test_full_rank_mode_trial_matches_dense_exponential_overlap(trial_cases: Tri
     )
     np.testing.assert_allclose(
         mode_overlap_u(walker_u, case.mode),
-        dense_overlap_u(walker_u, case.dense),
+        ucc_exponential_overlap(walker_u, case.dense),
         rtol=3.0e-12,
         atol=3.0e-12,
     )
@@ -388,7 +288,7 @@ def test_full_rank_mode_trial_matches_dense_exponential_overlap(trial_cases: Tri
     )
     np.testing.assert_allclose(
         jax.jit(mode_overlap_r)(case.walker_r, case.mode),
-        dense_overlap_r(case.walker_r, case.dense),
+        ucc_exponential_overlap(case.walker_r, case.dense),
         rtol=3.0e-12,
         atol=3.0e-12,
     )
@@ -408,14 +308,13 @@ def test_full_rank_mode_force_bias_matches_dense_open_shell(
         mixed_real_dtype_testing=jnp.float64,
         mixed_complex_dtype_testing=jnp.complex128,
     )
-    dense_ctx = build_ptuccsd_thouless_meas_ctx(case.ham, case.dense, cfg)
     mode_ctx = build_ptuccsd_mode_meas_ctx(case.ham, case.mode, cfg)
     noa, nob = case.mode.nocc
     walker_u = (case.walker_r[:, :noa], case.walker_r[:, :nob])
 
-    expected_u = dense_force_bias_uw(walker_u, case.ham, dense_ctx, case.dense)
+    expected_u = ucc_force_bias(walker_u, case.ham.chol, case.dense)
     actual_u = jax.jit(mode_force_bias_uw)(walker_u, case.ham, mode_ctx, case.mode)
-    expected_r = dense_force_bias_rw(case.walker_r, case.ham, dense_ctx, case.dense)
+    expected_r = ucc_force_bias(case.walker_r, case.ham.chol, case.dense)
     actual_r = jax.jit(mode_force_bias_rw)(case.walker_r, case.ham, mode_ctx, case.mode)
 
     np.testing.assert_allclose(actual_u, expected_u, rtol=3.0e-11, atol=3.0e-11)
@@ -499,7 +398,7 @@ def test_full_rank_mode_components_and_energy_match_dense_open_shell(
         mixed_real_dtype_testing=jnp.float64,
         mixed_complex_dtype_testing=jnp.complex128,
     )
-    dense_ctx = build_ptuccsd_thouless_meas_ctx(case.ham, case.dense, cfg)
+    dense_ctx = build_meas_ctx(case.ham, case.dense, cfg)
     mode_ctx = build_ptuccsd_mode_meas_ctx(
         case.ham,
         case.mode,
@@ -509,7 +408,7 @@ def test_full_rank_mode_components_and_energy_match_dense_open_shell(
     noa, nob = case.mode.nocc
     walker_u = (case.walker_r[:, :noa], case.walker_r[:, :nob])
 
-    expected_components_u = components_ptuccsd_thouless_uw_rh(
+    expected_components_u = components_uw_rh(
         walker_u,
         case.ham,
         dense_ctx,
@@ -521,7 +420,7 @@ def test_full_rank_mode_components_and_energy_match_dense_open_shell(
         mode_ctx,
         case.mode,
     )
-    expected_components_r = components_ptuccsd_thouless_rw_rh(
+    expected_components_r = components_rw_rh(
         case.walker_r,
         case.ham,
         dense_ctx,
@@ -641,7 +540,7 @@ def test_ucc_restricted_walker_batched_and_indexed_residuals_match_full_table(
         cfg,
         n_mode_chunks=3,
     )
-    walkers = _restricted_walker_population(case)
+    walkers = restricted_walker_population(case)
     common = jax.vmap(
         _ptuccsd_mode_energy_common_rw_rh,
         in_axes=(0, None, None, None),
@@ -702,156 +601,12 @@ def test_ucc_restricted_walker_batched_and_indexed_residuals_match_full_table(
     )
 
 
-def test_ucc_component_sampling_configuration_and_factory(trial_cases: TrialCases):
-    case = trial_cases
-    sys = System(case.mode.norb, case.mode.nocc, walker_kind="restricted")
-    sampling = PtuccsdModePairSamplingCfg(
-        chol_head_size=2,
-        pair_sample_size=16,
-        head_chol_batch_size=1,
-        track_half_sample_diagnostic=True,
-    )
-    defaults = PtuccsdModePairSamplingCfg(chol_head_size=2, pair_sample_size=16)
-    deterministic_ops = make_ptuccsd_mode_estimator_ops(sys, mixed_precision=False)
-    sampled_ops = make_ptuccsd_mode_estimator_ops(
-        sys,
-        mixed_precision=False,
-        component_sampling=sampling,
-    )
-    tuning = PtuccsdModePairTuningCfg(
-        target_tail_std_ha=1.0e6,
-        candidate_sample_sizes=(8,),
-        tuning_population_count=1,
-        settling_blocks=0,
-    )
-    tuned_ops = make_ptuccsd_mode_estimator_ops(
-        sys,
-        mixed_precision=False,
-        component_sampling=sampling,
-        component_tuning=tuning,
-    )
-    ctx = sampled_ops.build_estimator_ctx(case.ham, case.mode)
-
-    assert defaults.rank_head_by_guide is False
-    assert defaults.head_chol_batch_size == 0
-    assert defaults.tail_probability_uniform_mix == 0.0
-    assert deterministic_ops.block_components is None
-    assert deterministic_ops.use_for_population_control is False
-    assert sampled_ops.block_components is pair_sampled_ptuccsd_block_components
-    assert sampled_ops.use_for_population_control is True
-    assert sampled_ops.retune_block_components is None
-    assert tuned_ops.retune_block_components is not None
-    assert ctx.component_sampling == sampling
-    assert ctx.reference_chol_scores.shape == (case.ham.chol.shape[0],)
-    assert ctx.chol_head_indices.shape == (2,)
-    assert ctx.chol_tail_indices.shape == (case.ham.chol.shape[0] - 2,)
-    np.testing.assert_allclose(jnp.sum(ctx.chol_tail_prob), 1.0, atol=1.0e-14)
-    assert bool(jnp.all(ctx.chol_tail_prob > 0.0))
-
-    with pytest.raises(ValueError, match="must not exceed"):
-        build_ptuccsd_mode_meas_ctx(
-            case.ham,
-            case.mode,
-            component_sampling=PtuccsdModePairSamplingCfg(
-                chol_head_size=case.ham.chol.shape[0] + 1,
-                pair_sample_size=8,
-            ),
-        )
-    with pytest.raises(ValueError, match="at least two"):
-        PtuccsdModePairSamplingCfg(
-            chol_head_size=0,
-            pair_sample_size=1,
-            track_half_sample_diagnostic=True,
-        )
-    with pytest.raises(ValueError, match="requires an equilibration"):
-        make_ptuccsd_mode_estimator_ops(
-            sys,
-            mixed_precision=False,
-            component_tuning=tuning,
-        )
-
-
-@pytest.mark.parametrize("memory_mode", ["high", "low"])
-def test_ucc_full_head_block_components_match_exact_complex_numerator(
-    trial_cases: TrialCases,
-    memory_mode: str,
-):
-    case = trial_cases
-    sys = System(case.mode.norb, case.mode.nocc, walker_kind="restricted")
-    walkers = _restricted_walker_population(case)
-    sampling = PtuccsdModePairSamplingCfg(
-        chol_head_size=case.ham.chol.shape[0],
-        pair_sample_size=8,
-        head_chol_batch_size=2,
-        track_half_sample_diagnostic=True,
-    )
-    ops = make_ptuccsd_mode_estimator_ops(
-        sys,
-        n_mode_chunks=3,
-        memory_mode=memory_mode,
-        mixed_precision=False,
-        testing=True,
-        component_sampling=sampling,
-    )
-    ctx = ops.build_estimator_ctx(case.ham, case.mode)
-    candidate_weights = jnp.asarray(
-        [1.0 + 0.2j, 0.7 - 0.1j, 1.3 + 0.4j],
-        dtype=jnp.complex128,
-    )
-    exact_components = jax.vmap(
-        components_ptuccsd_mode_rw_rh,
-        in_axes=(0, None, None, None),
-    )(walkers, case.ham, ctx, case.mode)
-    expected_weight = jnp.sum(candidate_weights)
-    expected_numerator = jnp.sum(
-        candidate_weights[:, None] * exact_components,
-        axis=0,
-    )
-
-    evaluate = jax.jit(pair_sampled_ptuccsd_block_components, static_argnums=3)
-    result = evaluate(
-        walkers,
-        candidate_weights,
-        jax.random.PRNGKey(2603),
-        2,
-        case.ham,
-        ctx,
-        case.mode,
-    )
-    result_other_key = evaluate(
-        walkers,
-        candidate_weights,
-        jax.random.PRNGKey(2609),
-        2,
-        case.ham,
-        ctx,
-        case.mode,
-    )
-
-    assert isinstance(result, BlockComponentEstimate)
-    assert ctx.chol_tail_indices.shape == (0,)
-    np.testing.assert_allclose(result.weight, expected_weight, rtol=2.0e-12, atol=2.0e-12)
-    np.testing.assert_allclose(
-        result.numerator,
-        expected_numerator,
-        rtol=4.0e-11,
-        atol=4.0e-11,
-    )
-    np.testing.assert_allclose(result_other_key.numerator, result.numerator)
-    np.testing.assert_allclose(
-        result.diagnostics["pt_component_sampling_noise_real"], 0.0
-    )
-    np.testing.assert_allclose(
-        result.diagnostics["pt_component_sampling_noise_imag"], 0.0
-    )
-
-
 def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
     trial_cases: TrialCases,
 ):
     case = trial_cases
     sys = System(case.mode.norb, case.mode.nocc, walker_kind="restricted")
-    walkers = _restricted_walker_population(case)
+    walkers = restricted_walker_population(case)
     sampling = PtuccsdModePairSamplingCfg(
         chol_head_size=2,
         pair_sample_size=16384,
@@ -1014,167 +769,6 @@ def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
 
 
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
-def test_ucc_streamed_tuning_statistics_are_real_projected(
-    trial_cases: TrialCases,
-    memory_mode: str,
-):
-    case = trial_cases
-    walkers = _restricted_walker_population(case)
-    sampling = PtuccsdModePairSamplingCfg(chol_head_size=1, pair_sample_size=8)
-    cfg = PtuccsdModeMeasCfg(
-        memory_mode=memory_mode,
-        mixed_real_dtype=jnp.float64,
-        mixed_complex_dtype=jnp.complex128,
-        mixed_real_dtype_testing=jnp.float64,
-        mixed_complex_dtype_testing=jnp.complex128,
-    )
-    ctx = build_ptuccsd_mode_meas_ctx(
-        case.ham,
-        case.mode,
-        cfg,
-        n_mode_chunks=2,
-        component_sampling=sampling,
-    )
-    candidate_weights = jnp.asarray(
-        [1.0 + 0.4j, -0.2 + 0.6j, 1.1 - 0.5j],
-        dtype=jnp.complex128,
-    )
-    stats = stream_ptuccsd_mode_population_statistics(
-        walkers,
-        candidate_weights,
-        case.ham,
-        ctx,
-        case.mode,
-        n_walker_chunks=2,
-        chol_batch_size=2,
-    )
-
-    common = jax.vmap(
-        _ptuccsd_mode_energy_common_rw_rh,
-        in_axes=(0, None, None, None),
-    )(walkers, case.ham, ctx, case.mode)
-    all_terms = _ptuccsd_mode_chol_terms_for_walkers(
-        common,
-        case.ham.chol,
-        ctx.rot_chol_a,
-        ctx.chol_b,
-        ctx.rot_chol_b,
-        ctx,
-        case.mode,
-        n_chunks=2,
-    )
-    normalized_weights = candidate_weights / jnp.sum(candidate_weights)
-    walker_prob = jnp.abs(candidate_weights) / jnp.sum(jnp.abs(candidate_weights))
-    theta_reference = jnp.sum(normalized_weights * common.theta)
-    effective = all_terms[..., 1] + (1.0 - theta_reference) * all_terms[..., 0]
-    projected = jnp.real(normalized_weights[:, None] * effective)
-    expected_means = jnp.sum(projected, axis=0)
-    expected_seconds = jnp.sum(projected**2 / walker_prob[:, None], axis=0)
-    exact_components = jax.vmap(
-        components_ptuccsd_mode_rw_rh,
-        in_axes=(0, None, None, None),
-    )(walkers, case.ham, ctx, case.mode)
-    mean_components = jnp.sum(
-        candidate_weights[:, None] * exact_components,
-        axis=0,
-    ) / jnp.sum(candidate_weights)
-    expected_energy = jnp.real(
-        case.ham.h0
-        + mean_components[1]
-        + mean_components[2]
-        - mean_components[0] * mean_components[1]
-    )
-
-    np.testing.assert_allclose(stats.term_means, expected_means, atol=4.0e-11)
-    np.testing.assert_allclose(
-        stats.term_second_moments,
-        expected_seconds,
-        atol=4.0e-11,
-    )
-    np.testing.assert_allclose(stats.exact_block_energy_ha, expected_energy, atol=4.0e-11)
-
-    tuning = PtuccsdModePairTuningCfg(
-        target_tail_std_ha=1.0e6,
-        candidate_sample_sizes=(8,),
-        tuning_population_count=1,
-        minimum_head_fraction=0.0,
-        maximum_head_fraction=1.0,
-        walker_guide_policy="head_rms",
-        settling_blocks=0,
-    )
-    selected = select_ptuccsd_mode_pair_sampling(
-        stats,
-        tuning,
-        n_walkers=walkers.shape[0],
-        reference_guide_scores=np.asarray(ctx.reference_chol_scores),
-        calibration_std_ha=1.0,
-        calibration_source="test",
-        final_error_target_ha=None,
-        n_blocks=10,
-    )
-    assert selected.sampling.chol_head_size == 0
-    assert selected.sampling.pair_sample_size == 8
-    assert selected.sampling.walker_guide_policy == "head_rms"
-
-
-def test_ucc_component_tuning_installs_selected_context(trial_cases: TrialCases):
-    case = trial_cases
-    sys = System(case.mode.norb, case.mode.nocc, walker_kind="restricted")
-    equilibration_sampling = PtuccsdModePairSamplingCfg(
-        chol_head_size=1,
-        pair_sample_size=8,
-        track_half_sample_diagnostic=False,
-    )
-    tuning = PtuccsdModePairTuningCfg(
-        target_tail_std_ha=1.0e6,
-        candidate_sample_sizes=(8,),
-        minimum_head_fraction=0.0,
-        maximum_head_fraction=0.0,
-        tuning_n_chunks=2,
-        tuning_chol_batch_size=2,
-        tuning_population_count=1,
-        track_half_sample_diagnostic=False,
-        settling_blocks=0,
-    )
-    estimator_ops = make_ptuccsd_mode_estimator_ops(
-        sys,
-        mixed_precision=False,
-        component_sampling=equilibration_sampling,
-        component_tuning=tuning,
-    )
-    estimator_ctx = estimator_ops.build_estimator_ctx(case.ham, case.mode)
-    guide_ops = make_ptuccsd_mode_meas_ops(sys, mixed_precision=False)
-    state = SimpleNamespace(
-        walkers=_restricted_walker_population(case),
-        weights=jnp.asarray([1.0, 0.7, 1.2]),
-    )
-
-    def unused_advance(state_i, *, n_blocks):
-        del state_i, n_blocks
-        raise AssertionError("one-population tuning must not advance propagation")
-
-    assert estimator_ops.retune_block_components is not None
-    result = estimator_ops.retune_block_components(
-        state,
-        jnp.zeros((0, 3), dtype=jnp.complex128),
-        jnp.zeros((0,), dtype=jnp.complex128),
-        SimpleNamespace(n_blocks=20),
-        case.ham,
-        estimator_ctx,
-        case.mode,
-        guide_data=case.mode,
-        guide_meas_ops=guide_ops,
-        guide_meas_ctx=None,
-        advance_blocks=unused_advance,
-        target_error=None,
-    )
-    assert result.state is state
-    assert result.estimator_ctx.component_sampling is not None
-    assert result.estimator_ctx.component_sampling.chol_head_size == 0
-    assert result.estimator_ctx.component_sampling.pair_sample_size == 8
-
-
-@pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_truncated_mode_components_match_reconstructed_dense_kernel(
     trial_cases: TrialCases,
     memory_mode: str,
@@ -1195,14 +789,14 @@ def test_truncated_mode_components_match_reconstructed_dense_kernel(
         mixed_real_dtype_testing=jnp.float64,
         mixed_complex_dtype_testing=jnp.complex128,
     )
-    dense_ctx = build_ptuccsd_thouless_meas_ctx(case.ham, dense, cfg)
+    dense_ctx = build_meas_ctx(case.ham, dense, cfg)
     mode_ctx = build_ptuccsd_mode_meas_ctx(
         case.ham,
         trial,
         cfg,
         n_mode_chunks=3,
     )
-    expected = components_ptuccsd_thouless_rw_rh(
+    expected = components_rw_rh(
         case.walker_r,
         case.ham,
         dense_ctx,
@@ -1224,16 +818,7 @@ def test_mode_force_bias_mixed_precision_matches_dense_accuracy_policy(
         eigenvalues=case.mode.eigenvalues,
         modes=case.mode.modes.astype(jnp.float32),
     )
-    double_cfg = PtuccsdThoulessMeasCfg(
-        memory_mode="high",
-        mixed_real_dtype=jnp.float64,
-        mixed_complex_dtype=jnp.complex128,
-        mixed_real_dtype_testing=jnp.float64,
-        mixed_complex_dtype_testing=jnp.complex128,
-    )
-    double_ctx = build_ptuccsd_thouless_meas_ctx(case.ham, case.dense, double_cfg)
-    expected = dense_force_bias_rw(case.walker_r, case.ham, double_ctx, case.dense)
-
+    expected = ucc_force_bias(case.walker_r, case.ham.chol, case.dense)
     ops = make_ptuccsd_mode_force_bias_ops(sys, mixed_precision=True)
     mixed_ctx = ops.build_meas_ctx(case.ham, mixed_trial)
     actual = jax.jit(ops.require_kernel(k_force_bias))(
@@ -1267,15 +852,15 @@ def test_mode_energy_mixed_precision_matches_dense_accuracy_policy(
         eigenvalues=case.mode.eigenvalues,
         modes=case.mode.modes.astype(jnp.float32),
     )
-    double_cfg = PtuccsdThoulessMeasCfg(
+    double_cfg = PtuccsdMeasCfg(
         memory_mode=memory_mode,
         mixed_real_dtype=jnp.float64,
         mixed_complex_dtype=jnp.complex128,
         mixed_real_dtype_testing=jnp.float64,
         mixed_complex_dtype_testing=jnp.complex128,
     )
-    dense_ctx = build_ptuccsd_thouless_meas_ctx(case.ham, case.dense, double_cfg)
-    expected_components = components_ptuccsd_thouless_rw_rh(
+    dense_ctx = build_meas_ctx(case.ham, case.dense, double_cfg)
+    expected_components = components_rw_rh(
         case.walker_r,
         case.ham,
         dense_ctx,
@@ -1340,9 +925,9 @@ def test_mode_trial_runs_a_restricted_open_shell_afqmc_smoke_calculation():
     norb, noa, nob = 4, 2, 1
     nva, nvb = norb - noa, norb - nob
     factorization = factorize_t2_modes(
-        0.01 * _same_spin_tensor(rng, noa, nva),
+        0.01 * same_spin_tensor(rng, noa, nva),
         0.01 * rng.standard_normal((noa, nva, nob, nvb)),
-        0.01 * _same_spin_tensor(rng, nob, nvb),
+        0.01 * same_spin_tensor(rng, nob, nvb),
         mode_threshold=0.0,
         solver="dense",
     )
@@ -1484,71 +1069,6 @@ def test_discarded_norm_target_retains_minimum_required_combined_modes(
     assert extended.discarded_norm_fraction < natural.discarded_norm_fraction
 
 
-def test_ucisd_guide_and_t2_estimator_use_common_norm_controlled_rank(
-    trial_cases: TrialCases,
-):
-    case = trial_cases
-    noa, nob = case.dense.nocc
-    t1a = np.asarray(case.dense.mo_t_a[noa:, :]).T
-    t1b = np.asarray(case.dense.mo_t_b[nob:, :]).T
-    t2aa = np.asarray(case.dense.t2aa)
-    t2ab = np.asarray(case.dense.t2ab)
-    t2bb = np.asarray(case.dense.t2bb)
-    ci2aa = (
-        t2aa
-        + np.einsum("ia,jb->iajb", t1a, t1a)
-        - np.einsum("ib,ja->iajb", t1a, t1a)
-    )
-    ci2ab = t2ab + np.einsum("ia,jb->iajb", t1a, t1b)
-    ci2bb = (
-        t2bb
-        + np.einsum("ia,jb->iajb", t1b, t1b)
-        - np.einsum("ib,ja->iajb", t1b, t1b)
-    )
-    target = 0.35
-
-    guide_natural = factorize_ucisd_k_blocks(
-        ci2aa,
-        ci2ab,
-        ci2bb,
-        threshold=None,
-        discarded_norm_target=target,
-        solver="dense",
-    )
-    estimator_natural = factorize_t2_modes(
-        t2aa,
-        t2ab,
-        t2bb,
-        mode_threshold=None,
-        discarded_norm_target=target,
-        solver="dense",
-    )
-    ci2aa_work = ci2aa.copy()
-    ci2ab_work = ci2ab.copy()
-    ci2bb_work = ci2bb.copy()
-    guide, estimator = factorize_ucisd_and_t2_modes_common_rank(
-        ci2aa_work,
-        ci2ab_work,
-        ci2bb_work,
-        t1a,
-        t1b,
-        mode_threshold=None,
-        discarded_norm_target=target,
-        solver="dense",
-        overwrite_ci2=True,
-    )
-
-    expected_rank = max(guide_natural.rank, estimator_natural.rank)
-    assert guide.rank == estimator.rank == expected_rank
-    assert guide.natural_rank == guide_natural.rank
-    assert estimator.natural_rank == estimator_natural.rank
-    assert guide.discarded_norm_fraction <= target
-    assert estimator.discarded_norm_fraction <= target
-    np.testing.assert_allclose(ci2aa_work, t2aa, rtol=0.0, atol=2.0e-17)
-    np.testing.assert_allclose(ci2ab_work, t2ab, rtol=0.0, atol=2.0e-17)
-    np.testing.assert_allclose(ci2bb_work, t2bb, rtol=0.0, atol=2.0e-17)
-
-
 def test_loader_factories_and_pytree_support_restricted_open_shell(trial_cases: TrialCases):
     case = trial_cases
     noa, nob = case.dense.nocc
@@ -1589,7 +1109,7 @@ def test_loader_factories_and_pytree_support_restricted_open_shell(trial_cases: 
     assert make_ptuccsd_thouless_mode_trial_ops(sys).overlap is mode_overlap_r
     np.testing.assert_allclose(
         mode_overlap_r(case.walker_r, loaded),
-        dense_overlap_r(case.walker_r, case.dense),
+        ucc_exponential_overlap(case.walker_r, case.dense),
         rtol=3.0e-12,
         atol=3.0e-12,
     )

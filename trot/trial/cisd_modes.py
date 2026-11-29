@@ -10,6 +10,7 @@ from jax import tree_util
 
 from ..core.ops import TrialOps
 from ..core.system import System
+from .cisd import _CisdSpace, _restricted_overlap, get_rdm1, host_spin_adapted_kernel
 from .mode_factorization import (
     DENSE_EIGH_DRIVER,
     dense_symmetric_eigh,
@@ -40,32 +41,6 @@ class CisdModeFactorization:
     @property
     def pair_dim(self) -> int:
         return int(np.prod(self.modes.shape[1:]))
-
-
-def _restricted_k_matrix(amplitudes: np.ndarray) -> tuple[np.ndarray, int, int]:
-    amplitudes = np.asarray(amplitudes)
-    if amplitudes.ndim != 4:
-        raise ValueError(f"restricted doubles amplitudes must have rank 4, got {amplitudes.shape}.")
-    nocc, nvir, nocc_2, nvir_2 = amplitudes.shape
-    if (nocc_2, nvir_2) != (nocc, nvir):
-        raise ValueError(
-            "restricted doubles amplitudes must have shape "
-            f"{(nocc, nvir, nocc, nvir)}, got {amplitudes.shape}."
-        )
-    if np.iscomplexobj(amplitudes):
-        raise ValueError("restricted mode factorization currently requires real amplitudes.")
-    amplitudes = np.asarray(amplitudes, dtype=np.float64)
-
-    # Form K_(ia,jb) = 2 A_(ia,jb) - A_(ib,ja) one occupied slab at a
-    # time, avoiding a second full exchange-permuted amplitude tensor.
-    pair_dim = nocc * nvir
-    kernel = np.empty((pair_dim, pair_dim), dtype=np.float64, order="F")
-    for occupied in range(nocc):
-        slab = amplitudes[occupied]
-        kernel[occupied * nvir : (occupied + 1) * nvir] = (
-            2.0 * slab - slab.transpose(2, 1, 0)
-        ).reshape(nvir, pair_dim)
-    return kernel, nocc, nvir
 
 
 def factorize_cisd_k_modes(
@@ -109,7 +84,8 @@ def factorize_cisd_k_modes(
     if lanczos_maxiter is not None and lanczos_maxiter <= 0:
         raise ValueError("lanczos_maxiter must be positive when provided.")
 
-    kernel, nocc, nvir = _restricted_k_matrix(amplitudes)
+    kernel = host_spin_adapted_kernel(amplitudes, order="F")
+    nocc, nvir = np.shape(amplitudes)[:2]
     pair_dim = int(kernel.shape[0])
     if not 0 <= minimum_rank <= pair_dim:
         raise ValueError(f"minimum_rank must lie in [0, {pair_dim}], got {minimum_rank}.")
@@ -302,7 +278,7 @@ def factorize_cisd_k_modes(
 
 @tree_util.register_pytree_node_class
 @dataclass(frozen=True)
-class CisdModeTrial:
+class CisdModeTrial(_CisdSpace):
     """Restricted CISD trial stored as a spectral representation of its K matrix.
 
     The spin-adapted doubles kernel is
@@ -351,43 +327,6 @@ class CisdModeTrial:
             raise ValueError("nocc_t_core and nvir_t_outer must be nonnegative.")
 
     @property
-    def nocc(self) -> int:
-        """Number of active occupied orbitals."""
-        return int(self.ci1.shape[0])
-
-    @property
-    def nvir(self) -> int:
-        """Number of active virtual orbitals."""
-        return int(self.ci1.shape[1])
-
-    @property
-    def nocc_full(self) -> int:
-        """Number of occupied orbitals in the full AFQMC correlation space."""
-        return int(self.nocc_t_core + self.nocc)
-
-    @property
-    def nvir_full(self) -> int:
-        """Number of virtual orbitals in the full AFQMC correlation space."""
-        return int(self.nvir + self.nvir_t_outer)
-
-    @property
-    def norb(self) -> int:
-        """Number of orbitals in the full AFQMC correlation space."""
-        return int(self.nocc_full + self.nvir_full)
-
-    @property
-    def occ_act_slice(self) -> slice:
-        return slice(self.nocc_t_core, self.nocc_full)
-
-    @property
-    def vir_act_slice(self) -> slice:
-        return slice(self.nocc_full, self.nocc_full + self.nvir)
-
-    @property
-    def norb_act(self) -> int:
-        return int(self.nocc + self.nvir)
-
-    @property
     def mode_rank(self) -> int:
         return int(self.eigenvalues.shape[0])
 
@@ -407,14 +346,6 @@ class CisdModeTrial:
             nocc_t_core=nocc_t_core,
             nvir_t_outer=nvir_t_outer,
         )
-
-
-def get_rdm1(trial_data: CisdModeTrial) -> jax.Array:
-    """Return the restricted reference determinant density matrix."""
-    norb, nocc = trial_data.norb, trial_data.nocc_full
-    occ = jnp.arange(norb) < nocc
-    dm = jnp.diag(occ)
-    return jnp.stack([dm, dm], axis=0).astype(float)
 
 
 def mode_projections(trial_data: CisdModeTrial, matrix: jax.Array) -> jax.Array:
@@ -484,15 +415,7 @@ def mode_apply(
 
 def overlap_r(walker: jax.Array, trial_data: CisdModeTrial) -> jax.Array:
     """Overlap for a restricted walker and CISD trial."""
-    nocc_full = trial_data.nocc_full
-    wocc = walker[:nocc_full, :]
-    green = jnp.linalg.solve(wocc.T, walker.T)
-    det0 = jnp.linalg.det(wocc)
-
-    green_occ = green[trial_data.occ_act_slice, trial_data.vir_act_slice]
-    ci1g = jnp.einsum("pt,pt->", trial_data.ci1, green_occ, optimize="optimal")
-    doubles = mode_quadratic(trial_data, green_occ)
-    return (1.0 + 2.0 * ci1g + doubles) * det0 * det0
+    return _restricted_overlap(walker, trial_data, mode_quadratic)
 
 
 def make_cisd_mode_trial_data(

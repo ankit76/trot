@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from trot import driver, testing
-from trot.core.ops import k_energy, k_force_bias
+from trot.core.ops import k_energy, k_force_bias, o_rdm1
 from trot.core.system import System
 from trot.meas.cisd import (
     CisdMeasCfg,
@@ -171,6 +171,8 @@ def test_k_force_bias_and_energy_match_dense_in_double_precision(
         basis="restricted",
     )
     cfg = _double_cfg()
+    assert build_dense_meas_ctx(ham, dense_trial).cfg.memory_mode == "low"
+    assert build_k_meas_ctx(ham, k_trial).cfg.memory_mode == "high"
     dense_ctx = build_dense_meas_ctx(ham, dense_trial, cfg=cfg)
     k_ctx = build_k_meas_ctx(ham, k_trial, cfg=cfg)
     walker = testing.make_restricted_walker_near_ref(
@@ -184,6 +186,14 @@ def test_k_force_bias_and_energy_match_dense_in_double_precision(
 
     np.testing.assert_allclose(candidate_fb, dense_fb, rtol=2.0e-12, atol=2.0e-12)
     np.testing.assert_allclose(candidate_energy, dense_energy, rtol=2.0e-12, atol=2.0e-12)
+    sys = System(k_trial.norb, (k_trial.nocc_full, k_trial.nocc_full), "restricted")
+    low = make_cisd_k_meas_ops(sys, memory_mode="low", mixed_precision=False, testing=True)
+    ctx = low.build_meas_ctx(ham, k_trial)
+    np.testing.assert_allclose(low.require_kernel(k_energy)(walker, ham, ctx, k_trial),
+                               dense_energy, rtol=2e-12, atol=2e-12)
+    density = low.require_observable(o_rdm1)
+    np.testing.assert_allclose(density(walker, ham, ctx, k_trial),
+                               density(walker, ham, dense_ctx, dense_trial), atol=2e-12)
 
 
 def test_k_mixed_precision_policy_matches_dense_and_remains_accurate():
@@ -259,8 +269,7 @@ def test_k_trial_and_measurement_validation():
         make_cisd_k_trial_ops(System(norb=trial.norb, nelec=(3, 2), walker_kind="restricted"))
     with pytest.raises(ValueError, match="restricted walkers"):
         make_cisd_k_trial_ops(System(norb=trial.norb, nelec=(3, 3), walker_kind="unrestricted"))
-    with pytest.raises(ValueError, match="memory_mode='high'"):
-        make_cisd_k_meas_ops(restricted, memory_mode="low")
+    assert get_cisd_k_meas_cfg(make_cisd_k_meas_ops(restricted, memory_mode="low")).memory_mode == "low"
 
 
 def test_k_trial_runs_a_restricted_afqmc_smoke_calculation():

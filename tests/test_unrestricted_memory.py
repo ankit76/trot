@@ -13,10 +13,10 @@ from jax.sharding import Mesh, PartitionSpec as P
 
 from trot.core.ops import k_force_bias
 from trot.meas.chol_contract import contract_cholesky
-from trot.meas import ptuccsd_thouless, ptuccsd_modes, ucisd, ucisd_k_modes
+from trot.meas import _ucisd_spin, ptuccsd, ptuccsd_modes, ucisd, ucisd_modes
 from trot.sharding import replicate, shard_model_axis
 from trot.trial.ptuccsd_modes import make_ptuccsd_thouless_mode_trial_data
-from trot.trial.ucisd_k_modes import factorize_ucisd_k_blocks, make_ucisd_k_mode_trial_data
+from trot.trial.ucisd_modes import factorize_ucisd_k_modes, make_ucisd_mode_trial_data
 from tests.test_unrestricted_chol_batches import _case
 
 
@@ -42,20 +42,17 @@ def test_batched_contraction_matches_complex_dot(nchol, mixed):
     np.testing.assert_allclose(actual, expected, atol=8e-6 if mixed else 1e-12, rtol=2e-6 if mixed else 1e-12)
 
 
-@pytest.mark.parametrize('kind', ['ucisd', 'ptuccsd'])
 @pytest.mark.parametrize('walker_kind', ['restricted', 'unrestricted'])
 @pytest.mark.parametrize('mixed', [False, True])
-def test_dense_force_bias_matches_unbatched_contractions(monkeypatch, kind, walker_kind, mixed):
-    sys, ham, trial, walkers = _case(kind, walker_kind, nchol=67)
-    module = ucisd if kind == 'ucisd' else ptuccsd_thouless
-    factory = module.make_ucisd_meas_ops if kind == 'ucisd' else module.make_ptuccsd_thouless_meas_ops
-    ops = factory(sys, mixed_precision=mixed)
+def test_dense_ucisd_force_bias_matches_unbatched_contractions(monkeypatch, walker_kind, mixed):
+    sys, ham, trial, walkers = _case("ucisd", walker_kind, nchol=67)
+    ops = ucisd.make_ucisd_meas_ops(sys, mixed_precision=mixed)
     ctx = ops.build_meas_ctx(ham, trial)
     kernel = ops.require_kernel(k_force_bias)
     actual = jax.jit(jax.vmap(kernel, in_axes=(0, None, None, None)))(walkers, ham, ctx, trial)
     def old_contract(chol, matrix, cfg):
         return jnp.einsum('gij,ij->g', chol.astype(cfg.mixed_real_dtype), matrix.astype(cfg.mixed_complex_dtype))
-    monkeypatch.setattr(module, 'contract_cholesky', old_contract)
+    monkeypatch.setattr(_ucisd_spin, 'contract_cholesky', old_contract)
     expected = jax.vmap(kernel, in_axes=(0, None, None, None))(walkers, ham, ctx, trial)
     np.testing.assert_allclose(actual, expected, atol=3e-7 if mixed else 1e-12, rtol=2e-6 if mixed else 1e-12)
 
@@ -68,18 +65,18 @@ def _trial_pair(compressed):
     if not compressed:
         return (sys, ham, guide, estimator, walkers,
                 ucisd.make_ucisd_meas_ops(sys),
-                ptuccsd_thouless.make_ptuccsd_thouless_estimator_ops(sys, memory_mode='low'))
-    modes = factorize_ucisd_k_blocks(guide.c2aa, guide.c2ab, guide.c2bb, threshold=0., solver='dense')
+                ptuccsd.make_ptuccsd_estimator_ops(sys, memory_mode='low'))
+    modes = factorize_ucisd_k_modes(guide.c2aa, guide.c2ab, guide.c2bb, threshold=0., solver='dense')
     guide_data = dict(mo_coeff_a=guide.mo_coeff_a, mo_coeff_b=guide.mo_coeff_b,
         c1a=guide.c1a, c1b=guide.c1b, eigenvalues=modes.eigenvalues, modes=modes.modes)
-    guide = make_ucisd_k_mode_trial_data(guide_data, sys, mixed_precision=True)
+    guide = make_ucisd_mode_trial_data(guide_data, sys, mixed_precision=True)
     estimator_data = dict(t1a=estimator.mo_t_a[sys.nup:].T,
         t1b=estimator.mo_t_b[sys.ndn:].T, mo_coeff_b=estimator.mo_coeff_b,
         t2aa=estimator.t2aa, t2ab=estimator.t2ab, t2bb=estimator.t2bb, t2_layout='iajb')
     estimator = make_ptuccsd_thouless_mode_trial_data(estimator_data, sys,
         mode_threshold=0., mixed_precision=True)
     return (sys, ham, guide, estimator, walkers,
-            ucisd_k_modes.make_ucisd_k_mode_meas_ops(sys),
+            ucisd_modes.make_ucisd_mode_meas_ops(sys),
             ptuccsd_modes.make_ptuccsd_mode_estimator_ops(sys,
                 component_sampling=ptuccsd_modes.PtuccsdModePairSamplingCfg(chol_head_size=4, pair_sample_size=8)))
 
@@ -93,11 +90,11 @@ def test_estimator_reuses_only_matching_beta_basis(monkeypatch, compressed, same
     guide_ctx = guide_ops.build_meas_ctx(ham, guide)
     original = estimator_ops.build_estimator_ctx(ham, estimator)
     calls = []
-    transform = ptuccsd_thouless.transform_cholesky
+    transform = ptuccsd.transform_cholesky
     def tracked_transform(chol, **kwargs):
         calls.append(kwargs)
         return transform(chol, **kwargs)
-    monkeypatch.setattr(ptuccsd_thouless, 'transform_cholesky', tracked_transform)
+    monkeypatch.setattr(ptuccsd, 'transform_cholesky', tracked_transform)
     shared = estimator_ops.build_estimator_ctx_from_guide(ham, estimator, guide, guide_ctx)
     guide_base = getattr(guide_ctx, 'base', guide_ctx)
     base = getattr(shared, 'base', shared)
@@ -175,14 +172,14 @@ def test_mixed_driver_reuses_guide_context_at_initial_build(use_runtime, supplie
 
 
 def test_compressed_force_bias_matches_unbatched_contractions(monkeypatch):
-    from trot.meas import ucisd_modes
+    from trot.meas import ucisd_k
     _, ham, guide, _, walkers, guide_ops, _ = _trial_pair(True)
     ctx = guide_ops.build_meas_ctx(ham, guide)
     kernel = guide_ops.require_kernel(k_force_bias)
     actual = jax.jit(jax.vmap(kernel, in_axes=(0, None, None, None)))(walkers, ham, ctx, guide)
     def old_contract(chol, matrix, cfg):
         return jnp.einsum('gij,ij->g', chol.astype(cfg.mixed_real_dtype), matrix.astype(cfg.mixed_complex_dtype))
-    monkeypatch.setattr(ucisd_modes, 'contract_cholesky', old_contract)
+    monkeypatch.setattr(ucisd_k, 'contract_cholesky', old_contract)
     expected = jax.vmap(kernel, in_axes=(0, None, None, None))(walkers, ham, ctx, guide)
     np.testing.assert_allclose(actual, expected, atol=3e-7, rtol=2e-6)
 

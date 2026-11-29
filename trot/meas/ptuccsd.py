@@ -1,3 +1,5 @@
+"""Dense projected PT-UCCSD energy components for a separately chosen guide."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -9,33 +11,30 @@ import jax.numpy as jnp
 from jax import tree_util
 from jax.sharding import Mesh
 
-from ..core.ops import EstimatorOps, MeasOps, k_energy, k_force_bias
+from ..core.ops import EstimatorOps, o_pt_components
 from ..core.system import System
 from ..trial.doubles_contract import apply_doubles
 from ..ham.chol import HamChol
 from .chol_setup import shared_beta_cholesky, transform_cholesky
 from .chol_contract import contract_cholesky, contract_half_rotated
 from ..sharding import cholesky_model_mesh
-from ..trial.ptuccsd_thouless import (
-    PtuccsdThoulessTrial,
+from ..trial.ptuccsd import (
+    PtuccsdTrial,
     greenp_from_green,
-    overlap_r,
-    overlap_u,
     reference_overlap_r,
+    reference_overlap_u,
 )
-from .pt2ccsd import combine_first_order_energy
-
-o_pt_components = "pt_components"
+from .ptccsd import combine_first_order_energy
 
 
 @dataclass(frozen=True)
-class PtuccsdThoulessMeasCfg:
+class PtuccsdMeasCfg:
     memory_mode: Literal["low", "high"] = "high"
     mixed_real_dtype: jnp.dtype = jnp.float64
     mixed_complex_dtype: jnp.dtype = jnp.complex128
     mixed_real_dtype_testing: jnp.dtype = jnp.float32
     mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
-    chol_batch_size: int = 64  # force bias; also doubles in low-memory mode
+    chol_batch_size: int = 64
     chol_mesh: Mesh | None = None
 
     def __post_init__(self) -> None:
@@ -47,12 +46,12 @@ class PtuccsdThoulessMeasCfg:
 
 @tree_util.register_pytree_node_class
 @dataclass(frozen=True)
-class PtuccsdThoulessMeasCtx:
+class PtuccsdMeasCtx:
     h1_b: jax.Array
     chol_b: jax.Array
     rot_chol_a: jax.Array
     rot_chol_b: jax.Array
-    cfg: PtuccsdThoulessMeasCfg
+    cfg: PtuccsdMeasCfg
 
     def tree_flatten(self):
         return (self.h1_b, self.chol_b, self.rot_chol_a, self.rot_chol_b), (self.cfg,)
@@ -70,14 +69,14 @@ class PtuccsdThoulessMeasCtx:
         )
 
 
-def build_ptuccsd_thouless_meas_ctx(
+def build_meas_ctx(
     ham_data: HamChol,
-    trial_data: PtuccsdThoulessTrial,
-    cfg: PtuccsdThoulessMeasCfg = PtuccsdThoulessMeasCfg(),
+    trial_data: PtuccsdTrial,
+    cfg: PtuccsdMeasCfg = PtuccsdMeasCfg(),
     *,
     guide_data=None,
     guide_ctx=None,
-) -> PtuccsdThoulessMeasCtx:
+) -> PtuccsdMeasCtx:
     if ham_data.basis != "restricted":
         raise ValueError(
             "PT2-UCCSD Thouless measurements require a restricted-basis Hamiltonian."
@@ -94,7 +93,7 @@ def build_ptuccsd_thouless_meas_ctx(
         print("[setup] reusing guide beta-basis Cholesky tensor for PT2-UCCSD", flush=True)
     rot_chol_a = transform_cholesky(ham_data.chol, left=trial_data.mo_t_a.conj().T)
     rot_chol_b = transform_cholesky(chol_b, left=trial_data.mo_t_b.conj().T)
-    return PtuccsdThoulessMeasCtx(
+    return PtuccsdMeasCtx(
         h1_b=h1_b,
         chol_b=chol_b,
         rot_chol_a=rot_chol_a,
@@ -105,7 +104,7 @@ def build_ptuccsd_thouless_meas_ctx(
 
 def _green_blocks(
     walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     _, _, green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = (
         _half_green_blocks(walker, trial_data)
@@ -115,7 +114,7 @@ def _green_blocks(
 
 def _half_green_blocks(
     walker: tuple[jax.Array, jax.Array],
-    trial_data: PtuccsdThoulessTrial,
+    trial_data: PtuccsdTrial,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -156,7 +155,7 @@ def _half_green_blocks(
 def _chol_contract(
     chol: jax.Array,
     mat: jax.Array,
-    cfg: PtuccsdThoulessMeasCfg,
+    cfg: PtuccsdMeasCfg,
 ) -> jax.Array:
     """Contract a real Cholesky tensor with a complex matrix in mixed precision."""
 
@@ -166,7 +165,7 @@ def _chol_contract(
 def _energy_gl_batched(
     half_green: jax.Array,
     chol: jax.Array,
-    cfg: PtuccsdThoulessMeasCfg,
+    cfg: PtuccsdMeasCfg,
 ) -> jax.Array:
     """Form all half-Green--Cholesky products without dtype promotion."""
 
@@ -184,7 +183,7 @@ def _energy_gl_batched(
 def _energy_gl_scalar(
     half_green: jax.Array,
     chol_i: jax.Array,
-    cfg: PtuccsdThoulessMeasCfg,
+    cfg: PtuccsdMeasCfg,
 ) -> jax.Array:
     """Scalar-Cholesky counterpart of :func:`_energy_gl_batched`."""
 
@@ -199,94 +198,11 @@ def _energy_gl_scalar(
     )
 
 
-def _theta2_force_terms(
-    trial_data: PtuccsdThoulessTrial,
-    green_occ_a: jax.Array,
-    green_occ_b: jax.Array,
-    cfg: PtuccsdThoulessMeasCfg,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    t2aa, t2ab, t2bb = trial_data.t2aa, trial_data.t2ab, trial_data.t2bb
-    t2g_a = jnp.einsum(
-        "ptqu,pt->qu",
-        t2aa.astype(cfg.mixed_real_dtype),
-        green_occ_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    t2g_b = jnp.einsum(
-        "ptqu,pt->qu",
-        t2bb.astype(cfg.mixed_real_dtype),
-        green_occ_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    theta2a = 0.5 * jnp.einsum("qu,qu->", t2g_a, green_occ_a, optimize="optimal")
-    theta2b = 0.5 * jnp.einsum("qu,qu->", t2g_b, green_occ_b, optimize="optimal")
-    t2g_ab_a = jnp.einsum(
-        "ptqu,qu->pt",
-        t2ab.astype(cfg.mixed_real_dtype),
-        green_occ_b.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    theta2ab = jnp.einsum("pt,pt->", t2g_ab_a, green_occ_a, optimize="optimal")
-    return theta2a + theta2b + theta2ab, t2g_a, t2g_b, t2g_ab_a
-
-
-def force_bias_kernel_uw_rh(
-    walker: tuple[jax.Array, jax.Array],
-    ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
-) -> jax.Array:
-    green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = _green_blocks(
-        walker, trial_data
-    )
-    noa, nob = trial_data.nocc
-    chol_a = ham_data.chol
-    chol_b = meas_ctx.chol_b
-    cfg = meas_ctx.cfg
-
-    # Keep the determinant-reference force bias at full precision, matching
-    # the UCISD policy. Only the correlation correction is evaluated in the
-    # configured mixed precision below.
-    lg_a = jnp.einsum("gij,ij->g", chol_a, green_a, optimize="optimal")
-    lg_b = jnp.einsum("gij,ij->g", chol_b, green_b, optimize="optimal")
-    f0 = lg_a + lg_b
-
-    theta2, t2g_a, t2g_b, t2g_ab_a = _theta2_force_terms(
-        trial_data, green_occ_a, green_occ_b, cfg
-    )
-    t2g_ab_b = jnp.einsum(
-        "ptqu,pt->qu",
-        trial_data.t2ab.astype(cfg.mixed_real_dtype),
-        green_occ_a.astype(cfg.mixed_complex_dtype),
-        optimize="optimal",
-    )
-    t2_green_a = (greenp_a @ (t2g_a + t2g_ab_a).T) @ green_a[:noa, :]
-    t2_green_b = (greenp_b @ (t2g_b + t2g_ab_b).T) @ green_b[:nob, :]
-
-    fb_2_1 = theta2 * f0
-    fb_2_2 = -_chol_contract(chol_a, t2_green_a, cfg) - _chol_contract(
-        chol_b, t2_green_b, cfg
-    )
-    return f0 + fb_2_1 + fb_2_2 - f0 * theta2
-
-
-def force_bias_kernel_rw_rh(
-    walker: jax.Array,
-    ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
-) -> jax.Array:
-    noa, nob = trial_data.nocc
-    return force_bias_kernel_uw_rh(
-        (walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx, trial_data
-    )
-
-
 def _energy_components_uw_rh_full(
     walker: tuple[jax.Array, jax.Array],
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Reference full-Green implementation retained as a test oracle."""
 
@@ -432,8 +348,8 @@ def _energy_components_uw_rh_full(
 def _energy_components_uw_rh(
     walker: tuple[jax.Array, jax.Array],
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Spin-resolved PT2-UCCSD components with selectable doubles memory mode."""
 
@@ -636,24 +552,24 @@ def _energy_components_uw_rh(
     return theta2, electronic_0, h_t
 
 
-def components_ptuccsd_thouless_uw_rh(
+def components_uw_rh(
     walker: tuple[jax.Array, jax.Array],
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
     """Return guide-independent ``[theta, electronic_0, h_t]`` components."""
     return jnp.stack(_energy_components_uw_rh(walker, ham_data, meas_ctx, trial_data))
 
 
-def components_ptuccsd_thouless_rw_rh(
+def components_rw_rh(
     walker: jax.Array,
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
     noa, nob = trial_data.nocc
-    return components_ptuccsd_thouless_uw_rh(
+    return components_uw_rh(
         (walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx, trial_data
     )
 
@@ -661,10 +577,10 @@ def components_ptuccsd_thouless_rw_rh(
 def energy_kernel_uw_rh(
     walker: tuple[jax.Array, jax.Array],
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
-    components = components_ptuccsd_thouless_uw_rh(
+    components = components_uw_rh(
         walker, ham_data, meas_ctx, trial_data
     )
     return combine_first_order_energy(ham_data.h0, components)
@@ -673,61 +589,16 @@ def energy_kernel_uw_rh(
 def energy_kernel_rw_rh(
     walker: jax.Array,
     ham_data: HamChol,
-    meas_ctx: PtuccsdThoulessMeasCtx,
-    trial_data: PtuccsdThoulessTrial,
+    meas_ctx: PtuccsdMeasCtx,
+    trial_data: PtuccsdTrial,
 ) -> jax.Array:
-    components = components_ptuccsd_thouless_rw_rh(
+    components = components_rw_rh(
         walker, ham_data, meas_ctx, trial_data
     )
     return combine_first_order_energy(ham_data.h0, components)
 
 
-def make_ptuccsd_thouless_meas_ops(
-    sys: System,
-    memory_mode: Literal["low", "high"] = "high",
-    mixed_precision: bool = True,
-    testing: bool = False,
-    *,
-    chol_batch_size: int = 64,
-) -> MeasOps:
-    """Dense measurements; low-memory mode batches doubles over Cholesky vectors."""
-    cfg = PtuccsdThoulessMeasCfg(
-        memory_mode=memory_mode,
-        chol_batch_size=chol_batch_size,
-        mixed_real_dtype=jnp.float32 if mixed_precision else jnp.float64,
-        mixed_complex_dtype=jnp.complex64 if mixed_precision else jnp.complex128,
-        mixed_real_dtype_testing=jnp.float64 if testing else jnp.float32,
-        mixed_complex_dtype_testing=jnp.complex128 if testing else jnp.complex64,
-    )
-
-    walker_kind = sys.walker_kind.lower()
-    if walker_kind == "restricted":
-        if sys.nup < sys.ndn:
-            raise ValueError("Restricted PT2-UCCSD measurements require nup >= ndn.")
-        overlap_fn = overlap_r
-        kernels = {k_force_bias: force_bias_kernel_rw_rh, k_energy: energy_kernel_rw_rh}
-        components_fn = components_ptuccsd_thouless_rw_rh
-    elif walker_kind == "unrestricted":
-        overlap_fn = overlap_u
-        kernels = {k_force_bias: force_bias_kernel_uw_rh, k_energy: energy_kernel_uw_rh}
-        components_fn = components_ptuccsd_thouless_uw_rh
-    else:
-        raise ValueError(
-            "PT2-UCCSD Thouless measurements support restricted/unrestricted walkers, "
-            f"got: {sys.walker_kind}"
-        )
-
-    return MeasOps(
-        overlap=overlap_fn,
-        build_meas_ctx=lambda ham_data, trial_data: build_ptuccsd_thouless_meas_ctx(
-            ham_data, trial_data, cfg
-        ),
-        kernels=kernels,
-        observables={o_pt_components: components_fn},
-    )
-
-
-def make_ptuccsd_thouless_estimator_ops(
+def make_ptuccsd_estimator_ops(
     sys: System,
     memory_mode: Literal["low", "high"] = "high",
     mixed_precision: bool = True,
@@ -740,10 +611,16 @@ def make_ptuccsd_thouless_estimator_ops(
     ``memory_mode="low"`` bounds doubles work to ``chol_batch_size`` vectors;
     ``"high"`` retains the all-Cholesky contractions.
     """
-    if sys.walker_kind.lower() != "restricted" or sys.nup < sys.ndn:
-        raise ValueError("PT2-UCCSD estimators require a restricted walker with nup >= ndn.")
+    if sys.walker_kind == "restricted" and sys.nup >= sys.ndn:
+        overlap, components = reference_overlap_r, components_rw_rh
+    elif sys.walker_kind == "unrestricted":
+        overlap, components = reference_overlap_u, components_uw_rh
+    else:
+        raise ValueError(
+            "PT2-UCCSD requires unrestricted walkers or restricted walkers with nup >= ndn."
+        )
 
-    cfg = PtuccsdThoulessMeasCfg(
+    cfg = PtuccsdMeasCfg(
         memory_mode=memory_mode,
         chol_batch_size=chol_batch_size,
         mixed_real_dtype=jnp.float32 if mixed_precision else jnp.float64,
@@ -752,30 +629,51 @@ def make_ptuccsd_thouless_estimator_ops(
         mixed_complex_dtype_testing=jnp.complex128 if testing else jnp.complex64,
     )
     return EstimatorOps(
-        reference_overlap=reference_overlap_r,
-        components=components_ptuccsd_thouless_rw_rh,
+        reference_overlap=overlap,
+        components=components,
         combine_energy=combine_first_order_energy,
         component_names=("theta", "electronic_0", "h_t"),
-        build_estimator_ctx=lambda ham_data, trial_data: build_ptuccsd_thouless_meas_ctx(
+        build_estimator_ctx=lambda ham_data, trial_data: build_meas_ctx(
             ham_data, trial_data, cfg
         ),
-        build_estimator_ctx_from_guide=lambda ham_data, trial_data, guide_data, guide_ctx: build_ptuccsd_thouless_meas_ctx(
-            ham_data, trial_data, cfg, guide_data=guide_data, guide_ctx=guide_ctx
+        build_estimator_ctx_from_guide=lambda ham_data, trial_data, guide_data, guide_ctx: (
+            build_meas_ctx(
+                ham_data, trial_data, cfg, guide_data=guide_data, guide_ctx=guide_ctx
+            )
         ),
     )
 
 
+# Historical names for the projected estimator.
+Pt2uccsdTrial = PtuccsdTrial
+Pt2uccsdMeasCfg = PtuccsdMeasCfg
+Pt2uccsdMeasCtx = PtuccsdMeasCtx
+make_pt2uccsd_estimator_ops = make_ptuccsd_estimator_ops
+PtuccsdThoulessMeasCfg = PtuccsdMeasCfg
+PtuccsdThoulessMeasCtx = PtuccsdMeasCtx
+build_ptuccsd_thouless_meas_ctx = build_meas_ctx
+components_ptuccsd_thouless_rw_rh = components_rw_rh
+components_ptuccsd_thouless_uw_rh = components_uw_rh
+make_ptuccsd_thouless_estimator_ops = make_ptuccsd_estimator_ops
+
+
 __all__ = [
+    "PtuccsdMeasCfg",
+    "PtuccsdMeasCtx",
+    "build_meas_ctx",
+    "components_rw_rh",
+    "components_uw_rh",
+    "energy_kernel_rw_rh",
+    "energy_kernel_uw_rh",
+    "make_ptuccsd_estimator_ops",
+    "o_pt_components",
+    "Pt2uccsdMeasCfg",
+    "Pt2uccsdMeasCtx",
+    "make_pt2uccsd_estimator_ops",
     "PtuccsdThoulessMeasCfg",
     "PtuccsdThoulessMeasCtx",
     "build_ptuccsd_thouless_meas_ctx",
     "components_ptuccsd_thouless_rw_rh",
     "components_ptuccsd_thouless_uw_rh",
-    "energy_kernel_rw_rh",
-    "energy_kernel_uw_rh",
-    "force_bias_kernel_rw_rh",
-    "force_bias_kernel_uw_rh",
     "make_ptuccsd_thouless_estimator_ops",
-    "make_ptuccsd_thouless_meas_ops",
-    "o_pt_components",
 ]

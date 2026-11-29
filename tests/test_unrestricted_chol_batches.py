@@ -12,9 +12,9 @@ import pytest
 from trot.core.ops import k_energy
 from trot.core.system import System
 from trot.ham.chol import HamChol
-from trot.meas.pt2uccsd import make_pt2uccsd_estimator_ops, make_pt2uccsd_meas_ops
+from trot.meas.ptuccsd import make_ptuccsd_estimator_ops
 from trot.meas.ucisd import make_ucisd_meas_ops
-from trot.trial.ptuccsd_thouless import PtuccsdThoulessTrial
+from trot.trial.ptuccsd import PtuccsdTrial
 from trot.trial.ucisd import UcisdTrial
 
 
@@ -46,7 +46,7 @@ def _case(kind, walker_kind="restricted", nchol=7):
             c1a=jnp.asarray(t1a), c1b=jnp.asarray(t1b), c2aa=aa, c2bb=bb, c2ab=ab,
         )
     else:
-        trial = PtuccsdThoulessTrial(
+        trial = PtuccsdTrial(
             mo_t_a=jnp.asarray(np.vstack([np.eye(noa), t1a.T])),
             mo_t_b=jnp.asarray(np.vstack([np.eye(nob), t1b.T])),
             mo_coeff_b=jnp.asarray(beta), t2aa=aa, t2bb=bb, t2ab=ab,
@@ -69,11 +69,8 @@ def _ops(kind, sys, mode, mixed=True, batch_size=64):
     if kind == "ucisd":
         ops = make_ucisd_meas_ops(sys, **kwargs)
         return ops.require_kernel(k_energy), ops.build_meas_ctx
-    if sys.walker_kind == "restricted":
-        ops = make_pt2uccsd_estimator_ops(sys, **kwargs)
-        return ops.components, ops.build_estimator_ctx
-    ops = make_pt2uccsd_meas_ops(sys, **kwargs)
-    return ops.observables["pt_components"], ops.build_meas_ctx
+    ops = make_ptuccsd_estimator_ops(sys, **kwargs)
+    return ops.components, ops.build_estimator_ctx
 
 
 @pytest.mark.parametrize("kind", ["ucisd", "ptuccsd"])
@@ -126,20 +123,18 @@ def test_low_memory_uses_batched_products_and_only_pads_tail(kind):
     assert all(e.outvars[0].aval.shape[0] == 64 for e in pads)
 
 
-@pytest.mark.parametrize("factory", [make_ucisd_meas_ops, make_pt2uccsd_meas_ops,
-                                    make_pt2uccsd_estimator_ops])
+@pytest.mark.parametrize("factory", [make_ucisd_meas_ops, make_ptuccsd_estimator_ops])
 def test_factories_retain_high_memory_default(factory):
     sys, ham, trial, _ = _case("ucisd" if factory is make_ucisd_meas_ops else "ptuccsd")
     ops = factory(sys)
-    build_ctx = (ops.build_estimator_ctx if factory is make_pt2uccsd_estimator_ops
+    build_ctx = (ops.build_estimator_ctx if factory is make_ptuccsd_estimator_ops
                  else ops.build_meas_ctx)
     ctx = build_ctx(ham, trial)
     assert ctx.cfg.memory_mode == "high"
     assert ctx.cfg.chol_batch_size == 64
 
 
-@pytest.mark.parametrize("factory", [make_ucisd_meas_ops, make_pt2uccsd_meas_ops,
-                                    make_pt2uccsd_estimator_ops])
+@pytest.mark.parametrize("factory", [make_ucisd_meas_ops, make_ptuccsd_estimator_ops])
 @pytest.mark.parametrize("size", [0, -1, 1.5])
 def test_invalid_batch_size_is_rejected(factory, size):
     with pytest.raises(ValueError, match="positive integer"):

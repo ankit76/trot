@@ -220,6 +220,23 @@ def make_block_state_logger(
     return logging_block_fn
 
 
+def _guide_observables(
+    names, walkers, weights, w_sum, n_chunks, ham_data, meas_ctx, trial_data, meas_ops
+):
+    obs_samples: dict[str, jax.Array] = {}
+    for name in names:
+        kernel = meas_ops.require_observable(name)
+        samples = wk.vmap_chunked(kernel, n_chunks=n_chunks, in_axes=(0, None, None, None))(
+            walkers, ham_data, meas_ctx, trial_data
+        )
+        w_shape = (weights.shape[0],) + (1,) * max(samples.ndim - 1, 0)
+        num = jnp.sum(weights.reshape(w_shape) * samples, axis=0)
+        zero = jnp.zeros_like(num)
+        obs_samples[name] = jnp.where(w_sum == 0, zero, num / jnp.where(w_sum == 0, 1.0, w_sum))
+
+    return obs_samples
+
+
 def block(
     state: PropState,
     *,
@@ -292,7 +309,6 @@ def block(
         key_next, key_energy, key_sr = jax.random.split(state.rng_key, 3)
         weights = state.weights
         w_sum = jnp.sum(weights)
-        w_sum_safe = jnp.where(w_sum == 0, 1.0, w_sum)
         energy_estimate = meas_ops.block_energy(
             state.walkers,
             weights,
@@ -319,16 +335,17 @@ def block(
         e_estimate=(1.0 - alpha) * state.e_estimate + alpha * e_block,
     )
 
-    obs_samples: dict[str, jax.Array] = {}
-    for name in observable_names:
-        kernel = meas_ops.require_observable(name)
-        samples = wk.vmap_chunked(kernel, n_chunks=params.n_chunks, in_axes=(0, None, None, None))(
-            state.walkers, ham_data, meas_ctx, trial_data
-        )
-        w_shape = (weights.shape[0],) + (1,) * max(samples.ndim - 1, 0)
-        num = jnp.sum(weights.reshape(w_shape) * samples, axis=0)
-        zero = jnp.zeros_like(num)
-        obs_samples[name] = jnp.where(w_sum == 0, zero, num / w_sum_safe)
+    obs_samples = _guide_observables(
+        observable_names,
+        state.walkers,
+        weights,
+        w_sum,
+        params.n_chunks,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        meas_ops,
+    )
 
     zeta = jax.random.uniform(key_sr)
     w_sr, weights_sr = sr_fn(state.walkers, state.weights, zeta, sys.walker_kind)
@@ -489,6 +506,7 @@ def block_mixed_estimator(
     estimator_ops: EstimatorOps,
     estimator_ctx: Any,
     sr_fn: Callable = wk.stochastic_reconfiguration,
+    observable_names: tuple[str, ...] = (),
 ) -> tuple[PropState, BlockObs]:
     """Propagate with one guide and accumulate another estimator's statistics.
 
@@ -685,6 +703,17 @@ def block_mixed_estimator(
         e_estimate=(1.0 - alpha) * state.e_estimate + alpha * guide_energy,
     )
 
+    guide_observables = _guide_observables(
+        observable_names,
+        state.walkers,
+        guide_weights,
+        guide_weight,
+        params.n_chunks,
+        ham_data,
+        guide_meas_ctx,
+        guide_data,
+        guide_meas_ops,
+    )
     zeta = jax.random.uniform(key_sr)
     walkers_sr, weights_sr = sr_fn(
         state.walkers,
@@ -712,7 +741,7 @@ def block_mixed_estimator(
     }
     scalars.update(guide_diagnostics)
     scalars.update(estimator_diagnostics)
-    return state, BlockObs(scalars=scalars, observables={})
+    return state, BlockObs(scalars=scalars, observables=guide_observables)
 
 
 def block_fp(
