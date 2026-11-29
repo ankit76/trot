@@ -137,8 +137,9 @@ def test_low_memory_uses_batched_products_and_only_pads_tail(kind):
 
     pads = [e for e in nested_eqns(traced.jaxpr) if e.primitive.name == "pad"]
     assert pads
-    assert all(e.invars[0].aval.shape[0] == 3 for e in pads)
-    assert all(e.outvars[0].aval.shape[0] == 64 for e in pads)
+    for pad in pads:
+        assert pad.invars[0].aval.shape[0] == 3  # pyright: ignore[reportAttributeAccessIssue]
+        assert pad.outvars[0].aval.shape[0] == 64  # pyright: ignore[reportAttributeAccessIssue]
 
 
 @pytest.mark.parametrize("factory", [make_ucisd_meas_ops, make_ptuccsd_estimator_ops])

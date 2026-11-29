@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from jax import lax, tree_util, vmap
+from jax.typing import DTypeLike
 
 from ..core.ops import MeasOps, k_energy, k_force_bias
 from ..core.system import System
@@ -25,10 +26,10 @@ def _greenp_from_occ(green_occ: jax.Array) -> jax.Array:
 @dataclass(frozen=True)
 class UcisdtMeasCfg:
     memory_mode: str = "high"
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
 
 
 @tree_util.register_pytree_node_class

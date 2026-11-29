@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import tree_util
 from jax.sharding import Mesh
+from jax.typing import DTypeLike
 
 from ..core.ops import EstimatorOps, o_pt_components
 from ..core.system import System
@@ -30,10 +31,10 @@ from .ptccsd import combine_first_order_energy
 @dataclass(frozen=True)
 class PtuccsdMeasCfg:
     memory_mode: Literal["low", "high"] = "high"
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
     chol_batch_size: int = 64
     chol_mesh: Mesh | None = None
 

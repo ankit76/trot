@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax, tree_util
 from jax.sharding import Mesh, PartitionSpec as P
+from jax.typing import DTypeLike
 
 from ..ham.chol import HamChol
 from ..sharding import cholesky_model_mesh
@@ -147,7 +148,7 @@ def _unpack_symmetric_upper(packed: jax.Array, n: int) -> jax.Array:
 def _prepare_chol_for_vhs(
     chol: jax.Array,
     *,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     packed_cholesky: bool,
 ) -> jax.Array:
     # Fuse layout preparation with the cast; an eager FP64 reshape would
@@ -252,7 +253,7 @@ def _build_prop_ctx(
     ham_data: HamChol,
     rdm1: jax.Array,
     dt: float,
-    chol_flat_precision: jnp.dtype = jnp.float64,
+    chol_flat_precision: DTypeLike = jnp.float64,
     packed_cholesky: bool | None = None,
 ) -> CholAfqmcCtx:
     packed_cholesky = _resolve_packed_cholesky(

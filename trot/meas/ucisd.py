@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import tree_util
 from jax.sharding import Mesh
+from jax.typing import DTypeLike
 
 from ..core.ops import MeasOps, k_energy, k_force_bias
 from ..core.system import System
@@ -33,10 +34,10 @@ from ._ucisd_spin import (
 @dataclass(frozen=True)
 class UcisdMeasCfg:
     memory_mode: str = "low"  # or Literal["low","high"]
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
     chol_batch_size: int = 64  # force bias; also doubles in low-memory mode
     chol_mesh: Mesh | None = None
 

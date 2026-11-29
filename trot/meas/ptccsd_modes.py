@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import tree_util
 from jax.sharding import PartitionSpec as P
+from jax.typing import DTypeLike
 
 from .. import walkers as wk
 from ..core.ops import (
@@ -48,10 +49,10 @@ class PtccsdModeMeasCfg:
     """Precision and memory policy for mode-native PT-CCSD contractions."""
 
     memory_mode: Literal["low", "high"] = "high"
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
 
 
 @dataclass(frozen=True)

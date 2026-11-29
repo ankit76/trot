@@ -6,6 +6,7 @@ from numbers import Integral
 import jax
 import jax.numpy as jnp
 from jax import lax, tree_util
+from jax.typing import DTypeLike
 
 from ..core.ops import EstimatorOps, MeasOps, k_energy
 from ..core.system import System
@@ -20,10 +21,10 @@ from ..prop.types import PropState, QmcParams
 class PtccsdMeasCfg:
     memory_mode: str = "high"  # all Choleskies, as in dense CISD
     chol_batch_size: int = 64  # vectors per contraction in low-memory mode
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
 
     def __post_init__(self):
         if self.memory_mode not in {"low", "high"}:

@@ -12,7 +12,7 @@ An end-to-end differentiable Auxiliary Field Quantum Monte Carlo (AFQMC) code ba
 
 ## Usage
 
-The code can be installed as a package using pip:
+Trot requires Python 3.11 or newer. Install it with pip.
 
 ```
   pip install .

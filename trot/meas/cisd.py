@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from jax import lax, tree_util
+from jax.typing import DTypeLike
 
 from ..core.levels import LevelPack, LevelSpec
 from ..core.ops import MeasOps, k_energy, k_force_bias, o_rdm1
@@ -56,10 +57,10 @@ def _active_green_blocks(
 @dataclass(frozen=True)
 class CisdMeasCfg:
     memory_mode: str = "low"  # or Literal["low","high"]
-    mixed_real_dtype: jnp.dtype = jnp.float64
-    mixed_complex_dtype: jnp.dtype = jnp.complex128
-    mixed_real_dtype_testing: jnp.dtype = jnp.float32
-    mixed_complex_dtype_testing: jnp.dtype = jnp.complex64
+    mixed_real_dtype: DTypeLike = jnp.float64
+    mixed_complex_dtype: DTypeLike = jnp.complex128
+    mixed_real_dtype_testing: DTypeLike = jnp.float32
+    mixed_complex_dtype_testing: DTypeLike = jnp.complex64
 
 
 def get_cisd_meas_cfg(meas_ops: MeasOps) -> CisdMeasCfg | None:
@@ -281,8 +282,8 @@ def _k_apply_realimag(
     kernel: jax.Array,
     matrix: jax.Array,
     *,
-    real_dtype: jnp.dtype,
-    complex_dtype: jnp.dtype,
+    real_dtype: DTypeLike,
+    complex_dtype: DTypeLike,
 ) -> jax.Array:
     """Apply a real pair-space K matrix at an explicit precision."""
     applied = apply_pair_kernel(kernel.astype(real_dtype), matrix.reshape(-1))
@@ -293,8 +294,8 @@ def _k_quadratic_batched_realimag(
     kernel: jax.Array,
     matrices: jax.Array,
     *,
-    real_dtype: jnp.dtype,
-    complex_dtype: jnp.dtype,
+    real_dtype: DTypeLike,
+    complex_dtype: DTypeLike,
 ) -> jax.Array:
     """Sum ``x_g.T @ K @ x_g`` over a batch of pair-space matrices."""
     vectors = matrices.reshape(matrices.shape[0], kernel.shape[0])

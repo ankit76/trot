@@ -190,7 +190,7 @@ def test_complex_tail_mean_covariance_and_half_sample_noise(n, head, weights_kin
             real_mean = np.r_[mean.real, mean.imag]
             centered = real_values - real_mean
             covariance += (centered.T * prob.ravel()) @ centered / (5 if d == 0 else 4)
-    values = np.concatenate((samples.real, samples.imag), axis=-1)
+    values = np.concatenate((np.real(samples), np.imag(samples)), axis=-1)
     if weights_kind == "zero":
         np.testing.assert_array_equal(samples, 0)
         return

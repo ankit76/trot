@@ -200,7 +200,7 @@ def test_gpu_local_energy_matches_explicit_sample_sum(kind, mixed, n_data, n_mod
     )(common, h, ctx, t)
     terms = np.asarray(all_terms)
     heads = terms[:, layout.head_indices]
-    expected_head, expected_squared = heads.sum(axis=1), (heads.real**2).sum(axis=1)
+    expected_head, expected_squared = heads.sum(axis=1), (np.real(heads) ** 2).sum(axis=1)
     for chunks in (1, 5):
         actual_head, actual_squared = jax.jit(
             lambda common, h, c, t: local_cholesky_head(
@@ -218,7 +218,7 @@ def test_gpu_local_energy_matches_explicit_sample_sum(kind, mixed, n_data, n_mod
         np.testing.assert_allclose(actual_squared, expected_squared, rtol=tol, atol=tol)
 
     pi = np.asarray(weights) / np.asarray(weights).sum()
-    head_energy = np.asarray(common.base).real + np.real(expected_head)
+    head_energy = np.real(np.asarray(common.base)) + np.real(expected_head)
     deviations = abs(head_energy - np.sum(pi * head_energy))
     key = jax.random.PRNGKey(83)
     for clip in (100.0, float(np.median(deviations)), -1.0):  # none, some, all guarded
@@ -252,7 +252,7 @@ def test_gpu_local_energy_matches_explicit_sample_sum(kind, mixed, n_data, n_mod
                     global_iw = walkers[iw]
                     vals = (
                         accepted[global_iw]
-                        * terms[global_iw, model_id * width + ig].real
+                        * np.real(terms[global_iw, model_id * width + ig])
                         / (qd[iw] * p[ig])
                     )
                     vals = vals[: count + (d < rem)]

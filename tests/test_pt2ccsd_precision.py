@@ -115,9 +115,7 @@ def test_mixed_components_and_connected_energy_match_full_precision(
 
 def _dot_dtypes(value):
     """Collect dot operand dtypes through nested jit/scan jaxprs."""
-    if hasattr(value, "jaxpr"):
-        yield from _dot_dtypes(value.jaxpr)
-    elif hasattr(value, "eqns"):
+    if hasattr(value, "eqns"):
         for eqn in value.eqns:
             if eqn.primitive.name == "dot_general":
                 yield from (str(v.aval.dtype) for v in eqn.invars[:2])
@@ -169,7 +167,11 @@ def test_default_batches_all_choleskies_without_orbital_space_products(mixed):
     traced = jax.make_jaxpr(ops.components)(walkers[0], ham, ctx, trial)
     assert not any(eqn.primitive.name == "scan" for eqn in traced.jaxpr.eqns)
     dots = [eqn for eqn in traced.jaxpr.eqns if eqn.primitive.name == "dot_general"]
-    shapes = [v.aval.shape for dot in dots for v in dot.outvars]
+    shapes = [
+        v.aval.shape  # pyright: ignore[reportAttributeAccessIssue]
+        for dot in dots
+        for v in dot.outvars
+    ]
     assert (ham.chol.shape[0], trial.nocc, trial.norb) in shapes
     assert (ham.chol.shape[0], trial.norb, trial.norb) not in shapes
 

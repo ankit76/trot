@@ -123,21 +123,23 @@ def test_quadrature(target_spin):
     )
 
     trial_data = job.trial_data
-    meas_ctx = job._runtime_meas_ctx
+    _, meas_ctx, _ = job._prepare_runtime()
     ham_data = job.ham_data
 
     o1 = overlap_u_s2(w, trial_data)
     e1 = energy_kernel_uw_rh_s2(w, ham_data, meas_ctx, trial_data)
 
     # Spin projection
-    ## Brute force
+    ## Independent reference using composite Simpson integration in beta
     S = target_spin / 2.0
     Sz = (job.sys.nup - job.sys.ndn) / 2.0
 
-    ngrid = 1000
-    betas = jnp.linspace(0, jnp.pi, ngrid, endpoint=False)
+    n_intervals = 200
+    betas = jnp.linspace(0, jnp.pi, n_intervals + 1)
+    simpson = jnp.ones_like(betas).at[1:-1:2].set(4).at[2:-1:2].set(2)
+    simpson *= jnp.pi / (3 * n_intervals)
     wigner = lambda beta: trot.spin_proj.wigner_small_d(S, Sz, Sz, beta)
-    w_betas = jax.vmap(wigner)(betas) * jnp.sin(betas) * (2 * S + 1) / 2.0 * jnp.pi / ngrid
+    w_betas = simpson * jax.vmap(wigner)(betas) * jnp.sin(betas) * (2 * S + 1) / 2.0
 
     ## Overlap and energy with spin projection
     overlap_u_s2 = make_overlap_u_s2(betas, w_betas, overlap_g)
