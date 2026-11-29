@@ -18,10 +18,10 @@ The code can be installed as a package using pip:
   pip install .
 ```
 
-For use on GPUs with CUDA, install as:
+On Linux with an NVIDIA GPU and a CUDA 12-compatible driver, install the GPU extra.
 
 ```
-  pip install .[gpu]
+  pip install '.[gpu]'
 ```
 
 CPU calculations are only parallelized with multithreading (no MPI).

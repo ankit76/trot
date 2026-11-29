@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gpu = ["jaxlib[cuda]"] 
+gpu = ["jax[cuda12]"]
 
 [tool.setuptools.packages.find]
 include = ["trot*"]
