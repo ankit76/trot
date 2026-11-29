@@ -83,9 +83,9 @@ def _mixed_t2_contract(subscripts: str, t2: jax.Array, x: jax.Array) -> jax.Arra
 def _half_green_chol_batched(half_green: jax.Array, chol: jax.Array) -> jax.Array:
     # Avoid promoting the entire real (nchol, norb, norb) array to complex.
     if not jnp.iscomplexobj(chol) and jnp.iscomplexobj(half_green):
-        return jnp.einsum("ir,gqr->giq", half_green.real, chol, optimize="optimal") + 1j * jnp.einsum(
-            "ir,gqr->giq", half_green.imag, chol, optimize="optimal"
-        )
+        return jnp.einsum(
+            "ir,gqr->giq", half_green.real, chol, optimize="optimal"
+        ) + 1j * jnp.einsum("ir,gqr->giq", half_green.imag, chol, optimize="optimal")
     return jnp.einsum("ir,gqr->giq", half_green, chol, optimize="optimal")
 
 

@@ -275,8 +275,7 @@ def blocking_analysis_components(
     components_array = np.asarray(components)
     if components_array.ndim != 2:
         raise ValueError(
-            "components must have shape (n_blocks, n_components); "
-            f"got {components_array.shape}."
+            "components must have shape (n_blocks, n_components); " f"got {components_array.shape}."
         )
     if components_array.shape[0] != weights_array.shape[0]:
         raise ValueError(
@@ -296,9 +295,7 @@ def blocking_analysis_components(
         raise ValueError("The total component-estimator weight is numerically zero.")
     total_components = weighted_components.sum(axis=0)
     mean_components = total_components / total_weight
-    mean_energy = float(
-        np.real(np.asarray(combine_energy(h0, mean_components)).reshape(()))
-    )
+    mean_energy = float(np.real(np.asarray(combine_energy(h0, mean_components)).reshape(())))
 
     if block_grid is None:
         raw = np.unique(np.rint(np.geomspace(1, max(2, n // min_blocks), 18)).astype(int))
@@ -411,8 +408,7 @@ def component_estimator_outlier_mask(
     components_array = np.asarray(components)
     if components_array.ndim != 2:
         raise ValueError(
-            "components must have shape (n_blocks, n_components); "
-            f"got {components_array.shape}."
+            "components must have shape (n_blocks, n_components); " f"got {components_array.shape}."
         )
     if components_array.shape[0] != weights_array.shape[0]:
         raise ValueError(
@@ -753,8 +749,7 @@ def gamma_analysis_components(
     components_array = np.asarray(components)
     if components_array.ndim != 2:
         raise ValueError(
-            "components must have shape (n_blocks, n_components); "
-            f"got {components_array.shape}."
+            "components must have shape (n_blocks, n_components); " f"got {components_array.shape}."
         )
     if components_array.shape[0] != weights_array.shape[0]:
         raise ValueError(
@@ -777,19 +772,16 @@ def gamma_analysis_components(
 
     weighted_components = weights_array[:, None] * components_array
     mean_components = weighted_components.sum(axis=0) / weight_sum
-    mean_energy = float(
-        np.real(np.asarray(combine_energy(h0, mean_components)).reshape(()))
-    )
+    mean_energy = float(np.real(np.asarray(combine_energy(h0, mean_components)).reshape(())))
 
     n_components = int(mean_components.size)
-    packed_mean = np.concatenate(
-        (np.real(mean_components), np.imag(mean_components))
-    ).astype(float, copy=False)
+    packed_mean = np.concatenate((np.real(mean_components), np.imag(mean_components))).astype(
+        float, copy=False
+    )
 
     def real_energy(packed_components):
         component_values = (
-            packed_components[:n_components]
-            + 1.0j * packed_components[n_components:]
+            packed_components[:n_components] + 1.0j * packed_components[n_components:]
         )
         return jnp.real(combine_energy(h0, component_values))
 
@@ -799,9 +791,7 @@ def gamma_analysis_components(
     )
     mean_weight = weight_sum / n
     component_influence = (
-        weights_array[:, None]
-        * (components_array - mean_components[None, :])
-        / mean_weight
+        weights_array[:, None] * (components_array - mean_components[None, :]) / mean_weight
     )
     packed_influence = np.concatenate(
         (np.real(component_influence), np.imag(component_influence)),
@@ -822,9 +812,7 @@ def gamma_analysis_components(
     )
     warnings = list(analysis["warnings"])
     if denominator_fraction < 0.1:
-        warnings.append(
-            "complex weights strongly cancel in the component-ratio denominator"
-        )
+        warnings.append("complex weights strongly cancel in the component-ratio denominator")
     se_gamma = float(analysis["se_gamma"])
     bias = z_score = None
     if exact is not None:
@@ -860,9 +848,7 @@ def gamma_analysis_components(
         )
         effective_samples = analysis["effective_sample_size"]
         effective_samples_text = (
-            f"{float(effective_samples):.1f}"
-            if effective_samples is not None
-            else "unavailable"
+            f"{float(effective_samples):.1f}" if effective_samples is not None else "unavailable"
         )
         print(
             f"mu: {mean_energy:.16g}  Gamma SE: {se_gamma:.16g}  "

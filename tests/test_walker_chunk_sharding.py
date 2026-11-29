@@ -53,7 +53,8 @@ def test_rhf_energy_chunks_preserve_sharding(n_data, n_chunks):
     np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-10)
     assert actual.sharding.is_equivalent_to(NamedSharding(mesh, P("data")), 1)
     # No walker or full-Hamiltonian all-gathers belong in this kernel.
-    assert " all-gather(" not in compiled.as_text()
+    hlo = compiled.as_text()
+    assert hlo is not None and " all-gather(" not in hlo
     if n_data == 4 and n_chunks == 4:
         unchunked = (
             jax.jit(wk.vmap_chunked(_two_body_energy_restricted, 1, in_axes=(0, None)))
@@ -95,7 +96,8 @@ def test_chunks_support_tuple_walkers_fields_and_static_options(n_data, n_chunks
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
         np.testing.assert_allclose(a, b, rtol=2e-12, atol=2e-12)
         assert a.sharding.is_equivalent_to(NamedSharding(mesh, P("data")), a.ndim)
-    assert " all-gather(" not in compiled.as_text()
+    hlo = compiled.as_text()
+    assert hlo is not None and " all-gather(" not in hlo
 
 
 def test_shared_indices_keep_generic_chunking():
@@ -163,6 +165,7 @@ def test_chunked_rhf_blocks_match_single_device(n_data, mixed_precision, memory_
             ),
         )
         state, meas_ctx, prop_ctx = job._prepare_runtime()
+        assert isinstance(meas_ctx, RhfMeasCtx)
         assert meas_ctx.cfg.chol_batch_size == 3
         assert meas_ctx.cfg.memory_mode == ("high" if devices is None else memory_mode)
         assert wk.n_local_walkers(state.walkers) == (40 if devices is None else 40 // n_data)

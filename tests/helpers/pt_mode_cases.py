@@ -75,10 +75,7 @@ def same_spin_tensor(
 ) -> np.ndarray:
     raw = rng.standard_normal((nocc, nvir, nocc, nvir))
     return 0.25 * (
-        raw
-        - raw.transpose(2, 1, 0, 3)
-        - raw.transpose(0, 3, 2, 1)
-        + raw.transpose(2, 3, 0, 1)
+        raw - raw.transpose(2, 1, 0, 3) - raw.transpose(0, 3, 2, 1) + raw.transpose(2, 3, 0, 1)
     )
 
 
@@ -97,9 +94,7 @@ def make_unrestricted_case() -> TrialCases:
     nva, nvb = norb - noa, norb - nob
     mo_t_a = np.vstack([np.eye(noa), 0.06 * rng.standard_normal((nva, noa))])
     mo_t_b = np.vstack([np.eye(nob), 0.06 * rng.standard_normal((nvb, nob))])
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.12 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.12 * rng.standard_normal((norb, norb)))
     t2aa = 0.03 * same_spin_tensor(rng, noa, nva)
     t2ab = 0.03 * rng.standard_normal((noa, nva, nob, nvb))
     t2bb = 0.03 * same_spin_tensor(rng, nob, nvb)

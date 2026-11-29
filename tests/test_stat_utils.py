@@ -105,9 +105,7 @@ def test_component_gamma_matches_explicit_delta_method_projection():
     )
     mean_components = np.sum(weights[:, None] * components, axis=0) / np.sum(weights)
     component_influence = (
-        weights[:, None]
-        * (components - mean_components[None, :])
-        / np.mean(weights)
+        weights[:, None] * (components - mean_components[None, :]) / np.mean(weights)
     )
     expected_influence = (
         mean_components[1] * component_influence[:, 0]

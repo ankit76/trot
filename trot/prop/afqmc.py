@@ -62,9 +62,7 @@ def init_prop_state(
             wk.vmap_chunked(e_kernel, n_chunks=1, in_axes=(0, None, None, None)),
             compiler_options={"xla_gpu_autotune_level": 0},
         )
-        e_samples = jnp.real(
-            initial_energy(walker_0, ham_data, meas_ctx, trial_data)
-        )
+        e_samples = jnp.real(initial_energy(walker_0, ham_data, meas_ctx, trial_data))
         e_est = jnp.mean(e_samples)
 
     # Surface asynchronous energy failures during initialization, before the

@@ -17,8 +17,8 @@ from trot.meas.cisd import (
     force_bias_kernel_rw_rh_high as dense_force_bias_kernel,
     make_cisd_meas_ops,
 )
-from trot.meas.cisd_k import (
-    build_meas_ctx as build_k_meas_ctx,
+from trot.meas.cisd import (
+    build_k_meas_ctx,
     energy_kernel_rw_rh as k_energy_kernel,
     force_bias_kernel_rw_rh as k_force_bias_kernel,
     get_cisd_k_meas_cfg,
@@ -28,14 +28,14 @@ from trot.prop.afqmc import make_prop_ops
 from trot.prop.blocks import block
 from trot.prop.types import QmcParams
 from trot.trial.cisd import CisdTrial, overlap_r as dense_overlap_r
-from trot.trial.cisd_k import (
+from trot.trial.cisd import (
     CisdKTrial,
     build_spin_adapted_kernel,
     k_apply,
     k_quadratic,
     make_cisd_k_trial_data,
     make_cisd_k_trial_ops,
-    overlap_r as k_overlap_r,
+    k_overlap_r,
 )
 
 
@@ -189,11 +189,16 @@ def test_k_force_bias_and_energy_match_dense_in_double_precision(
     sys = System(k_trial.norb, (k_trial.nocc_full, k_trial.nocc_full), "restricted")
     low = make_cisd_k_meas_ops(sys, memory_mode="low", mixed_precision=False, testing=True)
     ctx = low.build_meas_ctx(ham, k_trial)
-    np.testing.assert_allclose(low.require_kernel(k_energy)(walker, ham, ctx, k_trial),
-                               dense_energy, rtol=2e-12, atol=2e-12)
+    np.testing.assert_allclose(
+        low.require_kernel(k_energy)(walker, ham, ctx, k_trial),
+        dense_energy,
+        rtol=2e-12,
+        atol=2e-12,
+    )
     density = low.require_observable(o_rdm1)
-    np.testing.assert_allclose(density(walker, ham, ctx, k_trial),
-                               density(walker, ham, dense_ctx, dense_trial), atol=2e-12)
+    np.testing.assert_allclose(
+        density(walker, ham, ctx, k_trial), density(walker, ham, dense_ctx, dense_trial), atol=2e-12
+    )
 
 
 def test_k_mixed_precision_policy_matches_dense_and_remains_accurate():
@@ -269,7 +274,10 @@ def test_k_trial_and_measurement_validation():
         make_cisd_k_trial_ops(System(norb=trial.norb, nelec=(3, 2), walker_kind="restricted"))
     with pytest.raises(ValueError, match="restricted walkers"):
         make_cisd_k_trial_ops(System(norb=trial.norb, nelec=(3, 3), walker_kind="unrestricted"))
-    assert get_cisd_k_meas_cfg(make_cisd_k_meas_ops(restricted, memory_mode="low")).memory_mode == "low"
+    assert (
+        get_cisd_k_meas_cfg(make_cisd_k_meas_ops(restricted, memory_mode="low")).memory_mode
+        == "low"
+    )
 
 
 def test_k_trial_runs_a_restricted_afqmc_smoke_calculation():

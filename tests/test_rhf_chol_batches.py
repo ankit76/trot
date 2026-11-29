@@ -65,7 +65,7 @@ def test_batched_energy_keeps_cholesky_and_walkers_distributed(n_data, n_chunks,
     greens = tuple(rng.normal(size=(40, 4, 8)) + 1j * rng.normal(size=(40, 4, 8)) for _ in range(2))
     ctx = _ctx(chol, 256)
     kernel = (
-        (lambda g, c: _two_body_energy_unrestricted(*g, c))
+        (lambda g, c: _two_body_energy_unrestricted(g[0], g[1], c))
         if unrestricted
         else (lambda g, c: _two_body_energy_restricted(g[0], c))
     )
@@ -85,7 +85,8 @@ def test_batched_energy_keeps_cholesky_and_walkers_distributed(n_data, n_chunks,
     actual = compiled(greens_s, ctx_s)
     np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-10)
     assert actual.sharding.is_equivalent_to(NamedSharding(mesh, P("data")), 1)
-    assert " all-gather(" not in compiled.as_text()
+    hlo = compiled.as_text()
+    assert hlo is not None and " all-gather(" not in hlo
 
 
 @pytest.mark.parametrize("size", [0, -1, 1.5])
@@ -114,4 +115,5 @@ def test_batched_workspace_does_not_materialize_all_cholesky_vectors():
     assert low.memory_analysis().temp_size_in_bytes < (
         0.5 * high.memory_analysis().temp_size_in_bytes
     )
-    assert " all-gather(" not in low.as_text()
+    hlo = low.as_text()
+    assert hlo is not None and " all-gather(" not in hlo

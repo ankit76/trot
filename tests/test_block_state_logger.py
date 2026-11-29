@@ -98,4 +98,4 @@ def test_block_state_logger_writes_each_block(tmp_path):
         assert saved["weights"].shape == (params.n_blocks,)
         assert saved["n_blocks_completed"] == params.n_blocks
         assert saved["sampling_complete"]
-        np.testing.assert_allclose(saved["energies"], out.block_energies[-params.n_blocks:])
+        np.testing.assert_allclose(saved["energies"], out.block_energies[-params.n_blocks :])

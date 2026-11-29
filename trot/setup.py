@@ -189,7 +189,10 @@ class Job:
         return prepared.state, prepared.meas_ctx, prepared.prop_ctx
 
     def prepare_runtime(
-        self, *, state: PropState | None = None, meas_ctx: object | None = None,
+        self,
+        *,
+        state: PropState | None = None,
+        meas_ctx: object | None = None,
         prop_ctx: object | None = None,
     ) -> tuple[PropState, QmcRuntime]:
         """Prepare owned inputs for this Job or a low-level mixed/PT driver.
@@ -198,10 +201,15 @@ class Job:
         new Cholesky ordering in this Job's caches as well.
         """
         state, meas_ctx, prop_ctx = self._prepare_runtime(
-            state=state, meas_ctx=meas_ctx, prop_ctx=prop_ctx,
+            state=state,
+            meas_ctx=meas_ctx,
+            prop_ctx=prop_ctx,
         )
         return state, QmcRuntime(
-            self.ham_data, prop_ctx, meas_ctx, on_update=self._adopt_runtime,
+            self.ham_data,
+            prop_ctx,
+            meas_ctx,
+            on_update=self._adopt_runtime,
         )
 
     def kernel(self, **driver_kwargs: Any) -> QmcResult | MixedEstimatorQmcResult:
@@ -212,6 +220,7 @@ class Job:
         assert isinstance(self.params, self.params_cls)
         driver_kwargs.setdefault("mesh", self.mesh)
         if self.params_cls is QmcParams:
+            assert isinstance(self.params, QmcParams)
             state, runtime = self.prepare_runtime(
                 state=driver_kwargs.pop("state", None),
                 meas_ctx=driver_kwargs.pop("meas_ctx", None),
@@ -322,7 +331,11 @@ def _assemble_job(
     selections = _mode_options(
         "custom" if manual_guide or job_cls is not Job else guide,
         estimator if default_projection or estimator is not None else "guide",
-        guide_modes, estimator_modes, cisd_workflow, compression, pair_sampling,
+        guide_modes,
+        estimator_modes,
+        cisd_workflow,
+        compression,
+        pair_sampling,
     )
     if isinstance(obj_or_staged, StagedInputs):
         staged = _prepare_stage_modes(obj_or_staged, **selections, verbose=verbose, persist=False)
@@ -399,7 +412,11 @@ def _assemble_job(
         guide_bundle = guide
     elif not all(value is not None for value in (trial_data, trial_ops, meas_ops)):
         guide_bundle, staged = _guide_bundle(
-            staged, sys, guide, mixed_precision, workflow,
+            staged,
+            sys,
+            guide,
+            mixed_precision,
+            workflow,
             overrides=(trial_data, trial_ops, meas_ops) if manual_guide else None,
         )
     else:

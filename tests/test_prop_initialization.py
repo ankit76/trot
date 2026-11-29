@@ -1,3 +1,4 @@
+from typing import Any
 from trot import config
 
 config.configure_once(use_gpu=False)
@@ -29,7 +30,8 @@ def test_initializers_reuse_supplied_context_and_preserve_standalone_fallback(ki
         initialize = init_afqmc if kind == "afqmc" else init_cpmc
 
     sys = System(
-        norb=2, nelec=(1, 1),
+        norb=2,
+        nelec=(1, 1),
         walker_kind="unrestricted" if kind == "uccsd" else "restricted",
     )
     params = QmcParams(n_walkers=2, n_chunks=1, seed=903)
@@ -45,17 +47,20 @@ def test_initializers_reuse_supplied_context_and_preserve_standalone_fallback(ki
         return jnp.asarray(1.0 + 0.0j)
 
     def energy(walker, ham, ctx, trial):
-        return ham + ctx["offset"] + sum(
-            jnp.sum(jnp.abs(leaf) ** 2) for leaf in jax.tree_util.tree_leaves(walker)
+        return (
+            ham
+            + ctx["offset"]
+            + sum(jnp.sum(jnp.abs(leaf) ** 2) for leaf in jax.tree_util.tree_leaves(walker))
         )
 
-    meas_ops = MeasOps(
-        overlap=overlap, build_meas_ctx=build_context, kernels={k_energy: energy}
-    )
-    kwargs = dict(
-        sys=sys, ham_data=jnp.asarray(0.25), trial_data=trial_data,
+    meas_ops = MeasOps(overlap=overlap, build_meas_ctx=build_context, kernels={k_energy: energy})
+    kwargs: dict[str, Any] = dict(
+        sys=sys,
+        ham_data=jnp.asarray(0.25),
+        trial_data=trial_data,
         trial_ops=TrialOps(overlap=overlap, get_rdm1=lambda trial: trial),
-        meas_ops=meas_ops, params=params,
+        meas_ops=meas_ops,
+        params=params,
     )
     standalone = initialize(**kwargs)
     assert len(builds) == 1
@@ -85,16 +90,16 @@ def test_afqmc_uses_optional_initial_energy_kernel_without_replacing_regular_ene
         calls.append("initial")
         return ham + jnp.sum(jnp.abs(walker) ** 2)
 
-    meas_ops = MeasOps(
-        overlap=overlap, kernels={k_energy: energy, k_energy_init: initial_energy}
-    )
+    meas_ops = MeasOps(overlap=overlap, kernels={k_energy: energy, k_energy_init: initial_energy})
     walkers = jnp.stack([jnp.eye(2, 1), 2.0 * jnp.eye(2, 1)])
     ham = jnp.asarray(0.25)
     state = init_afqmc(
         sys=System(norb=2, nelec=(1, 1), walker_kind="restricted"),
-        ham_data=ham, trial_data=None,
+        ham_data=ham,  # pyright: ignore[reportArgumentType]  # Scalar test Hamiltonian.
+        trial_data=None,
         trial_ops=TrialOps(overlap=overlap, get_rdm1=lambda trial: trial),
-        meas_ops=meas_ops, params=QmcParams(n_walkers=2, seed=905),
+        meas_ops=meas_ops,
+        params=QmcParams(n_walkers=2, seed=905),
         initial_walkers=walkers,
     )
     assert calls == ["initial"]

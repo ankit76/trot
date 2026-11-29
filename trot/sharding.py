@@ -93,7 +93,7 @@ def plan_cholesky_layout(
         mass[d] += prob[i]
     permutation = np.full((n_model, width), -1, dtype=np.int64)
     for d, group in enumerate(groups):
-        permutation[d, :len(group)] = group
+        permutation[d, : len(group)] = group
     permutation = permutation.ravel()
     inverse = np.empty(n_chol, dtype=np.int64)
     valid = permutation >= 0
@@ -105,8 +105,16 @@ def plan_cholesky_layout(
     local_head[~head_valid] = 0
     local_prob = np.zeros(n_model * width, dtype=np.float64)
     local_prob[tail_new] = prob
-    return CholeskyLayout(permutation, inverse, head_new, tail_new, prob,
-                          local_head, head_valid, local_prob.reshape(n_model, width))
+    return CholeskyLayout(
+        permutation,
+        inverse,
+        head_new,
+        tail_new,
+        prob,
+        local_head,
+        head_valid,
+        local_prob.reshape(n_model, width),
+    )
 
 
 def remap_cholesky_layout(layout, head_indices, tail_indices, tail_prob) -> CholeskyLayout:
@@ -125,12 +133,20 @@ def remap_cholesky_layout(layout, head_indices, tail_indices, tail_prob) -> Chol
     local_head = np.zeros((n_model, hwidth), dtype=np.int32)
     valid = np.zeros_like(local_head, dtype=bool)
     for d, group in enumerate(groups):
-        local_head[d, :len(group)] = group
-        valid[d, :len(group)] = True
+        local_head[d, : len(group)] = group
+        valid[d, : len(group)] = True
     local_prob = np.zeros(layout.permutation.size, dtype=np.float64)
     local_prob[tail_new] = prob
-    return CholeskyLayout(layout.permutation, layout.inverse_permutation,
-        head_new, tail_new, prob, local_head, valid, local_prob.reshape(n_model, width))
+    return CholeskyLayout(
+        layout.permutation,
+        layout.inverse_permutation,
+        head_new,
+        tail_new,
+        prob,
+        local_head,
+        valid,
+        local_prob.reshape(n_model, width),
+    )
 
 
 def redistribute_cholesky(x, mesh: Mesh, layout: CholeskyLayout, *, batch_size: int = 16):
@@ -144,8 +160,13 @@ def redistribute_cholesky(x, mesh: Mesh, layout: CholeskyLayout, *, batch_size: 
     """
     if isinstance(x, np.ndarray):
         return shard_cholesky_layout(x, mesh, layout)
-    if (not isinstance(x, jax.Array) or not x.is_fully_addressable
-            or x.ndim == 0 or x.shape[0] != layout.n_chol or batch_size <= 0):
+    if (
+        not isinstance(x, jax.Array)
+        or not x.is_fully_addressable
+        or x.ndim == 0
+        or x.shape[0] != layout.n_chol
+        or batch_size <= 0
+    ):
         raise ValueError("Expected fully addressable Cholesky rows and a positive transfer batch.")
     if not has_model_axis(mesh) or _mesh_axis_size(mesh, "model") != layout.n_model:
         raise ValueError("Mesh model size does not match the Cholesky layout.")
@@ -164,18 +185,26 @@ def redistribute_cholesky(x, mesh: Mesh, layout: CholeskyLayout, *, batch_size: 
         for (start, stop), data in sources.items():
             positions = np.flatnonzero((indices >= start) & (indices < stop))
             for offset in range(0, positions.size, batch_size):
-                dest = positions[offset:offset + batch_size]
+                dest = positions[offset : offset + batch_size]
                 local = jax.device_put(indices[dest] - start, data.sharding)
                 result[dest] = np.asarray(data[local])
         return result
 
-    result = jax.make_array_from_callback((layout.permutation.size, *x.shape[1:]),
-        NamedSharding(mesh, P("model")), block, dtype=x.dtype)
+    result = jax.make_array_from_callback(
+        (layout.permutation.size, *x.shape[1:]),
+        NamedSharding(mesh, P("model")),
+        block,
+        dtype=x.dtype,
+    )
     return result.block_until_ready()
 
 
 def shard_cholesky_layout(
-    x: NDArray[np.generic], mesh: Mesh, layout: CholeskyLayout, *, dtype: DTypeLike | None = None,
+    x: NDArray[np.generic],
+    mesh: Mesh,
+    layout: CholeskyLayout,
+    *,
+    dtype: DTypeLike | None = None,
 ) -> jax.Array:
     """Place a host array using the layout without a full permuted host copy.
 
@@ -196,8 +225,10 @@ def shard_cholesky_layout(
         return out
 
     return jax.make_array_from_callback(
-        (layout.permutation.size, *x.shape[1:]), NamedSharding(mesh, P("model")),
-        block, dtype=target_dtype,
+        (layout.permutation.size, *x.shape[1:]),
+        NamedSharding(mesh, P("model")),
+        block,
+        dtype=target_dtype,
     )
 
 
@@ -244,7 +275,9 @@ def cholesky_model_mesh(chol: ArrayLike) -> Mesh | None:
     Pass the returned mesh explicitly to compiled setup helpers.
     """
     sharding = getattr(chol, "sharding", None)
-    if not isinstance(sharding, NamedSharding) or not has_model_axis(sharding.mesh):
+    if not isinstance(sharding, NamedSharding) or not isinstance(sharding.mesh, Mesh):
+        return None
+    if not has_model_axis(sharding.mesh):
         return None
     spec = tuple(sharding.spec)
     if not spec or spec[0] != "model" or any(axis is not None for axis in spec[1:]):

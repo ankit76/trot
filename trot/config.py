@@ -8,7 +8,6 @@ import sys
 import warnings
 from dataclasses import dataclass
 
-
 # An OOM on one GPU can strand the other ranks in Acquire/Initialize clique.
 # XLA otherwise leaves these NCCL rendezvous waiting indefinitely. Its timeout
 # starts after the initial 10-second warning. Allow another 30 minutes so a

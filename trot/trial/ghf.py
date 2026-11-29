@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -248,7 +250,7 @@ def make_ghf_trial_ops(sys: System) -> TrialOps:
     )
 
 
-def make_ghf_trial_data(data: dict, sys: System) -> GhfTrial:
+def make_ghf_trial_data(data: Mapping[str, Any], sys: System) -> GhfTrial:
     mo = jnp.asarray(data["mo"])
     mo_occ = mo[:, : sys.ne]
     return GhfTrial(mo_occ)

@@ -1,3 +1,4 @@
+from typing import Any
 from dataclasses import replace
 
 from trot import config
@@ -30,6 +31,7 @@ from trot.meas.cisd import (
     force_bias_kernel_rw_rh_high as dense_force_bias_kernel,
 )
 from trot.meas.cisd_modes import (
+    CisdModeMeasCtx,
     CisdModePairTuningCfg,
     CisdModePopulationStats,
     CisdModePairSamplingCfg,
@@ -453,12 +455,8 @@ def test_truncated_overlap_force_bias_and_energy_match_zero_padded_modes():
 
 @pytest.mark.parametrize("nocc_t_core,nvir_t_outer", [(0, 0), (1, 2)])
 @pytest.mark.parametrize("n_chol", [0, 1, 256, 257, 513])
-def test_measurement_context_singles_across_cholesky_batches(
-    nocc_t_core, nvir_t_outer, n_chol
-):
-    _, trial, _, _ = _make_dense_and_mode_trials(
-        nocc_t_core=nocc_t_core, nvir_t_outer=nvir_t_outer
-    )
+def test_measurement_context_singles_across_cholesky_batches(nocc_t_core, nvir_t_outer, n_chol):
+    _, trial, _, _ = _make_dense_and_mode_trials(nocc_t_core=nocc_t_core, nvir_t_outer=nvir_t_outer)
     rng = np.random.default_rng(872)
     chol = 0.03 * rng.normal(size=(n_chol, trial.norb, trial.norb))
     ham = HamChol(
@@ -558,14 +556,19 @@ def test_initial_energy_cholesky_batches_match_dense(
     mixed_precision, n_chol, nocc_t_core, nvir_t_outer
 ):
     dense_trial, mode_trial, _, _ = _make_dense_and_mode_trials(
-        nocc=2, nvir=3, nocc_t_core=nocc_t_core, nvir_t_outer=nvir_t_outer,
+        nocc=2,
+        nvir=3,
+        nocc_t_core=nocc_t_core,
+        nvir_t_outer=nvir_t_outer,
         mode_dtype=jnp.float32 if mixed_precision else jnp.float64,
     )
     rng = np.random.default_rng(875)
     chol = 0.03 * rng.normal(size=(n_chol, mode_trial.norb, mode_trial.norb))
     ham = HamChol(
-        h0=jnp.asarray(0.25), h1=jnp.eye(mode_trial.norb),
-        chol=jnp.asarray(chol), basis="restricted",
+        h0=jnp.asarray(0.25),
+        h1=jnp.eye(mode_trial.norb),
+        chol=jnp.asarray(chol),
+        basis="restricted",
     )
     cfg = CisdMeasCfg(
         memory_mode="high",
@@ -654,7 +657,10 @@ def test_runtime_initialization_builds_cisd_measurement_context_once(mixed_preci
     from trot.runtime_layout import DefaultRuntimeLayout
 
     _, trial, _, _ = _make_dense_and_mode_trials(
-        nocc=2, nvir=3, nocc_t_core=1, nvir_t_outer=2,
+        nocc=2,
+        nvir=3,
+        nocc_t_core=1,
+        nvir_t_outer=2,
         mode_dtype=jnp.float32 if mixed_precision else jnp.float64,
     )
     sys = System(
@@ -664,7 +670,9 @@ def test_runtime_initialization_builds_cisd_measurement_context_once(mixed_preci
         jax.random.PRNGKey(881), norb=trial.norb, n_chol=7, basis="restricted"
     )
     meas_ops = make_cisd_mode_meas_ops(
-        sys, mixed_precision=mixed_precision, n_mode_chunks=2,
+        sys,
+        mixed_precision=mixed_precision,
+        n_mode_chunks=2,
         energy_sampling=CisdModePairSamplingCfg(
             chol_head_size=2, pair_sample_size=16, guide_chol_batch_size=2
         ),
@@ -677,19 +685,25 @@ def test_runtime_initialization_builds_cisd_measurement_context_once(mixed_preci
         built_contexts.append(ctx)
         return ctx
 
-    job = SimpleNamespace(
-        sys=sys, ham_data=ham, trial_data=trial,
+    job: Any = SimpleNamespace(
+        sys=sys,
+        ham_data=ham,
+        trial_data=trial,
         trial_ops=make_cisd_mode_trial_ops(sys),
         meas_ops=replace(meas_ops, build_meas_ctx=build_context),
         prop_ops=make_prop_ops("restricted", "restricted"),
         params=QmcParams(n_walkers=2, n_chunks=2, seed=882),
-        params_cls=QmcParams, mesh=None,
+        params_cls=QmcParams,
+        mesh=None,
     )
     layout = DefaultRuntimeLayout()
     prepared = layout.prepare(job)
+    assert isinstance(prepared.meas_ctx, CisdModeMeasCtx)
     assert len(built_contexts) == 1
     assert prepared.meas_ctx is built_contexts[0]
-    expected = jnp.real(mode_energy_kernel(prepared.state.walkers[0], ham, prepared.meas_ctx, trial))
+    expected = jnp.real(
+        mode_energy_kernel(prepared.state.walkers[0], ham, prepared.meas_ctx, trial)
+    )
     tolerance = 2.0e-6 if mixed_precision else 2.0e-12
     np.testing.assert_allclose(prepared.state.e_estimate, expected, rtol=tolerance, atol=tolerance)
 
@@ -838,9 +852,7 @@ def test_pair_sampling_config_validation_and_factory_opt_in():
     with pytest.raises(ValueError, match="tuning_population_spacing_blocks"):
         CisdModePairTuningCfg(tuning_population_spacing_blocks=0)
     with pytest.raises(ValueError, match="walker_guide_policy"):
-        CisdModePairTuningCfg(
-            walker_guide_policy="invalid"  # pyright: ignore[reportArgumentType]
-        )
+        CisdModePairTuningCfg(walker_guide_policy="invalid")  # pyright: ignore[reportArgumentType]
 
     _, trial, _, _ = _make_dense_and_mode_trials(nocc=2, nvir=3)
     sys = System(
@@ -1668,9 +1680,7 @@ def test_population_tuner_uses_held_out_variance_and_population_relative_budget(
         selected.target_tail_std_ha,
         0.35 * stats.independent_population_std_ha,
     )
-    assert selected.target_tail_std_source == (
-        "0.350 x independent population standard deviation"
-    )
+    assert selected.target_tail_std_source == ("0.350 x independent population standard deviation")
 
 
 def test_hf_guide_tuner_uses_population_moments_to_select_ranked_estimator():

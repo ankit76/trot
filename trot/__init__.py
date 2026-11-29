@@ -1,6 +1,13 @@
 """Public AFQMC entry points. JAX configuration is deferred until a driver is imported."""
 
+from typing import TYPE_CHECKING
+
 from . import _module_aliases as _module_aliases
+
+if TYPE_CHECKING:
+    from .afqmc import Afqmc, Afqmc as AFQMC
+    from .cisd_workflow import CcModeConfig
+    from .trial.builders import Estimator, Guide, make_estimator, make_guide
 
 __all__ = ["Afqmc", "AFQMC", "CcModeConfig", "Guide", "Estimator", "make_guide", "make_estimator"]
 

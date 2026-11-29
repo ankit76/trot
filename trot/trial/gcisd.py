@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -97,7 +99,7 @@ def make_gcisd_trial_ops(sys: System) -> TrialOps:
     )
 
 
-def make_gcisd_trial_data(data: dict, sys: System) -> GcisdTrial:
+def make_gcisd_trial_data(data: Mapping[str, Any], sys: System) -> GcisdTrial:
     ci1 = jnp.asarray(data["ci1"])
     ci2 = jnp.asarray(data["ci2"])
     mo = jnp.asarray(data["mo_coeff"])

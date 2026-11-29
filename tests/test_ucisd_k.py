@@ -16,12 +16,12 @@ from trot.meas.ucisd import (
     energy_kernel_rw_rh as dense_energy_kernel,
     force_bias_kernel_rw_rh as dense_force_bias_kernel,
 )
-from trot.meas.ucisd_k import (
+from trot.meas.ucisd import (
     _combined_pair_batch,
     _k_quadratic_batched_realimag,
-    build_meas_ctx as build_k_meas_ctx,
-    energy_kernel_rw_rh as k_energy_kernel,
-    force_bias_kernel_rw_rh as k_force_bias_kernel,
+    build_k_meas_ctx,
+    k_energy_rw_rh as k_energy_kernel,
+    k_force_bias_rw_rh as k_force_bias_kernel,
     get_ucisd_k_meas_cfg,
     make_ucisd_k_meas_ops,
 )
@@ -29,24 +29,21 @@ from trot.prop.afqmc import make_prop_ops
 from trot.prop.blocks import block
 from trot.prop.types import QmcParams
 from trot.trial.ucisd import UcisdTrial, overlap_r as dense_overlap_r
-from trot.trial.ucisd_k import (
+from trot.trial.ucisd import (
     UcisdKTrial,
     build_ucisd_kernel,
     k_apply,
     k_quadratic,
     make_ucisd_k_trial_data,
     make_ucisd_k_trial_ops,
-    overlap_r as k_overlap_r,
+    k_overlap_r,
 )
 
 
 def _same_spin_tensor(rng: np.random.Generator, nocc: int, nvir: int) -> np.ndarray:
     raw = rng.standard_normal((nocc, nvir, nocc, nvir))
     return 0.25 * (
-        raw
-        - raw.transpose(2, 1, 0, 3)
-        - raw.transpose(0, 3, 2, 1)
-        + raw.transpose(2, 3, 0, 1)
+        raw - raw.transpose(2, 1, 0, 3) - raw.transpose(0, 3, 2, 1) + raw.transpose(2, 3, 0, 1)
     )
 
 
@@ -199,7 +196,7 @@ def test_ucisd_kernel_and_trial_data_conversion_discard_dense_blocks():
     )
     converted_from_k = make_ucisd_k_trial_data(
         {
-            "mo_coeff_a": dense.mo_coeff_a[:, :dense.nocc[0]],
+            "mo_coeff_a": dense.mo_coeff_a[:, : dense.nocc[0]],
             "mo_coeff_b": dense.mo_coeff_b,
             "c1a": dense.c1a,
             "c1b": dense.c1b,
@@ -217,7 +214,9 @@ def test_ucisd_kernel_and_trial_data_conversion_discard_dense_blocks():
     np.testing.assert_allclose(converted.k, trial.k, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(converted_from_k.k, trial.k, rtol=0.0, atol=0.0)
     walker = _walker(trial)
-    np.testing.assert_allclose(k_overlap_r(walker, converted_from_k), dense_overlap_r(walker, dense))
+    np.testing.assert_allclose(
+        k_overlap_r(walker, converted_from_k), dense_overlap_r(walker, dense)
+    )
     assert converted.k.dtype == jnp.float64
     assert not hasattr(converted, "c2aa")
     assert not hasattr(converted, "c2ab")
@@ -364,7 +363,10 @@ def test_k_trial_and_measurement_validation():
         make_ucisd_k_trial_ops(unrestricted)
     with pytest.raises(ValueError, match="only restricted walkers"):
         make_ucisd_k_meas_ops(unrestricted)
-    assert get_ucisd_k_meas_cfg(make_ucisd_k_meas_ops(restricted, memory_mode="low")).memory_mode == "low"
+    assert (
+        get_ucisd_k_meas_cfg(make_ucisd_k_meas_ops(restricted, memory_mode="low")).memory_mode
+        == "low"
+    )
 
 
 def test_k_trial_runs_a_restricted_afqmc_smoke_calculation():

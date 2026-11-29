@@ -361,9 +361,7 @@ def _thouless_half_green_force_bias_blocks(
     green_rows = trial_data.mo_t.conj()[:nocc, :] @ half_green
     green_occ = green_rows[:, nocc:stop]
     greenp = trial_data.mo_t.conj() @ half_green[:, nocc:stop]
-    greenp = greenp.at[nocc:stop, :].add(
-        -jnp.eye(trial_data.nvir, dtype=greenp.dtype)
-    )
+    greenp = greenp.at[nocc:stop, :].add(-jnp.eye(trial_data.nvir, dtype=greenp.dtype))
     return half_green, green_rows, green_occ, greenp
 
 
@@ -379,8 +377,8 @@ def _thouless_half_green_blocks(
     shape ``(n_chol, norb, norb)``.
     """
 
-    half_green, green_rows, green_occ, greenp = (
-        _thouless_half_green_force_bias_blocks(walker, trial_data)
+    half_green, green_rows, green_occ, greenp = _thouless_half_green_force_bias_blocks(
+        walker, trial_data
     )
     green = trial_data.mo_t.conj() @ half_green
     return half_green, green, green_rows, green_occ, greenp
@@ -459,8 +457,8 @@ def force_bias_pt_thouless_rw_rh(
 ) -> jax.Array:
     """Restricted exponential-guide force bias using a half Green function."""
 
-    half_green, green_rows, green_occ, greenp = (
-        _thouless_half_green_force_bias_blocks(walker, trial_data)
+    half_green, green_rows, green_occ, greenp = _thouless_half_green_force_bias_blocks(
+        walker, trial_data
     )
     f0 = 2.0 * jnp.einsum(
         "giq,iq->g",
@@ -499,9 +497,7 @@ def _components_pt_thouless_rw_rh_full(
         greenp,
         green_rows=green[:nocc, :],
     )
-    e1_2 = 2.0 * hg * theta2 - 2.0 * jnp.einsum(
-        "pq,pq->", h1, t2_green, optimize="optimal"
-    )
+    e1_2 = 2.0 * hg * theta2 - 2.0 * jnp.einsum("pq,pq->", h1, t2_green, optimize="optimal")
 
     lg = jnp.einsum("gpq,pq->g", chol, green, optimize="optimal")
     gl = _energy_gl_batched(green, chol, meas_ctx.cfg)
@@ -624,9 +620,7 @@ def _ptccsd_thouless_mode_chol_terms(
             optimize="optimal",
         )
         gl_occ_i = reference_occ @ gl_trial_i
-        glgp_i = jnp.einsum(
-            "pi,it->pt", gl_occ_i, greenp_mixed, optimize="optimal"
-        )
+        glgp_i = jnp.einsum("pi,it->pt", gl_occ_i, greenp_mixed, optimize="optimal")
         e223_i = mode_quadratic_matrices(
             trial_data,
             glgp_i[None, ...],
@@ -683,9 +677,7 @@ def _ptccsd_thouless_mode_chol_terms(
         gl_trial,
         optimize="optimal",
     )
-    glgp = jnp.einsum(
-        "gpi,it->gpt", gl_occ, greenp_mixed, optimize="optimal"
-    )
+    glgp = jnp.einsum("gpi,it->gpt", gl_occ, greenp_mixed, optimize="optimal")
     e223 = mode_quadratic_matrices(
         trial_data,
         glgp,
@@ -755,9 +747,16 @@ def _ptccsd_thouless_mode_chol_index_moments_for_walkers(
     compute_projection_moments: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     return pt_sampling.head_moments(
-        common, chol_indices, ham_data, meas_ctx, trial_data, terms_fn=_local_cholesky_head_terms,
-        n_walker_chunks=n_walker_chunks, chol_batch_size=chol_batch_size,
-        theta_reference=theta_reference, compute_projection_moments=compute_projection_moments,
+        common,
+        chol_indices,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        terms_fn=_local_cholesky_head_terms,
+        n_walker_chunks=n_walker_chunks,
+        chol_batch_size=chol_batch_size,
+        theta_reference=theta_reference,
+        compute_projection_moments=compute_projection_moments,
     )
 
 
@@ -849,7 +848,10 @@ def configure_ptccsd_mode_pair_sampling(
 ) -> PtccsdThoulessModeMeasCtx:
     """Attach the exact Cholesky head and tail proposal to this measurement context."""
     return pt_sampling.configure_pair_sampling(
-        meas_ctx, sampling, guide_scores, n_chol=meas_ctx.rot_chol.shape[0],
+        meas_ctx,
+        sampling,
+        guide_scores,
+        n_chol=meas_ctx.rot_chol.shape[0],
     )
 
 
@@ -859,7 +861,12 @@ def _local_cholesky_context_specs(ctx):
 
 def _local_cholesky_head_terms(common, indices, h, ctx, trial, *, n_chunks):
     return _ptccsd_thouless_mode_chol_terms_for_walkers(
-        common, h.chol[indices], ctx.rot_chol[indices], ctx, trial, n_chunks=n_chunks,
+        common,
+        h.chol[indices],
+        ctx.rot_chol[indices],
+        ctx,
+        trial,
+        n_chunks=n_chunks,
     )
 
 
@@ -874,9 +881,16 @@ def pair_sampled_ptccsd_block_components(
 ) -> BlockComponentEstimate:
     """Return the exact complex block weight and sampled PT component numerator."""
     return pt_sampling.sample_block_components(
-        walkers, candidate_weights, rng_key, n_chunks, ham_data, meas_ctx, trial_data,
+        walkers,
+        candidate_weights,
+        rng_key,
+        n_chunks,
+        ham_data,
+        meas_ctx,
+        trial_data,
         common_fn=_ptccsd_thouless_mode_energy_common,
-        terms_fn=_local_cholesky_head_terms, pair_fn=_ptccsd_thouless_mode_chol_pair_terms,
+        terms_fn=_local_cholesky_head_terms,
+        pair_fn=_ptccsd_thouless_mode_chol_pair_terms,
         context_specs_fn=_local_cholesky_context_specs,
     )
 
@@ -914,11 +928,17 @@ def stream_ptccsd_mode_population_statistics(
 ) -> PtccsdModePopulationStats:
     """Stream projected residual moments in walker and Cholesky batches."""
     return pt_sampling.stream_population_statistics(
-        walkers, candidate_weights, ham_data, meas_ctx, trial_data,
-        n_walker_chunks=n_walker_chunks, chol_batch_size=chol_batch_size,
+        walkers,
+        candidate_weights,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        n_walker_chunks=n_walker_chunks,
+        chol_batch_size=chol_batch_size,
         common_batch=_ptccsd_mode_population_common_batch,
         term_batch=_ptccsd_mode_population_term_batch,
-        stats_type=PtccsdModePopulationStats, label="PT",
+        stats_type=PtccsdModePopulationStats,
+        label="PT",
     )
 
 
@@ -942,10 +962,16 @@ def select_ptccsd_mode_pair_sampling(
     n_blocks: int,
 ) -> PtccsdModePairTuningResult:
     return pt_sampling.select_pair_sampling(
-        stats, cfg, n_walkers=n_walkers, reference_guide_scores=reference_guide_scores,
-        calibration_std_ha=calibration_std_ha, calibration_source=calibration_source,
-        final_error_target_ha=final_error_target_ha, n_blocks=n_blocks,
-        sampling_type=PtccsdModePairSamplingCfg, result_type=PtccsdModePairTuningResult,
+        stats,
+        cfg,
+        n_walkers=n_walkers,
+        reference_guide_scores=reference_guide_scores,
+        calibration_std_ha=calibration_std_ha,
+        calibration_source=calibration_source,
+        final_error_target_ha=final_error_target_ha,
+        n_blocks=n_blocks,
+        sampling_type=PtccsdModePairSamplingCfg,
+        result_type=PtccsdModePairTuningResult,
     )
 
 
@@ -967,13 +993,22 @@ def retune_ptccsd_mode_pair_sampling(
 ) -> BlockComponentRetuneResult:
     """Calibrate the production sampler on exact projected population statistics."""
     return pt_sampling.retune_pair_sampling(
-        state, params, ham_data, estimator_ctx, trial_data, guide_data=guide_data,
-        guide_meas_ops=guide_meas_ops, reference_overlap=det_overlap_thouless_r,
-        advance_blocks=advance_blocks, tuning_cfg=tuning_cfg, target_error=target_error,
+        state,
+        params,
+        ham_data,
+        estimator_ctx,
+        trial_data,
+        guide_data=guide_data,
+        guide_meas_ops=guide_meas_ops,
+        reference_overlap=det_overlap_thouless_r,
+        advance_blocks=advance_blocks,
+        tuning_cfg=tuning_cfg,
+        target_error=target_error,
         stream_statistics=stream_ptccsd_mode_population_statistics,
         average_statistics=average_ptccsd_mode_population_statistics,
         select_sampling=select_ptccsd_mode_pair_sampling,
-        configure_sampling=configure_ptccsd_mode_pair_sampling, label="PT",
+        configure_sampling=configure_ptccsd_mode_pair_sampling,
+        label="PT",
     )
 
 
@@ -1016,9 +1051,7 @@ def energy_pt_thouless_rw_rh(
     meas_ctx: PtccsdThoulessModeMeasCtx,
     trial_data: PtccsdThoulessModeTrial,
 ) -> jax.Array:
-    theta2, electronic_0, h_t = components_pt_thouless_rw_rh(
-        walker, ham_data, meas_ctx, trial_data
-    )
+    theta2, electronic_0, h_t = components_pt_thouless_rw_rh(walker, ham_data, meas_ctx, trial_data)
     return ham_data.h0 + electronic_0 + h_t - theta2 * electronic_0
 
 
@@ -1048,9 +1081,7 @@ def make_ptccsd_thouless_mode_meas_ops(
         )
     overlap = overlap_ptccsd_thouless_r if exponentiate_t2 else det_overlap_thouless_r
     observables = (
-        {o_pt_components: inverse_guide_components_pt_thouless_rw_rh}
-        if exponentiate_t2
-        else {}
+        {o_pt_components: inverse_guide_components_pt_thouless_rw_rh} if exponentiate_t2 else {}
     )
     cfg = PtccsdModeMeasCfg(
         memory_mode=memory_mode,
@@ -1123,9 +1154,7 @@ def make_ptccsd_thouless_mode_estimator_ops(
             component_sampling=sampling_for_hamiltonian(component_sampling, ham_data),
         ),
         block_components=(
-            pair_sampled_ptccsd_block_components
-            if component_sampling is not None
-            else None
+            pair_sampled_ptccsd_block_components if component_sampling is not None else None
         ),
         retune_block_components=(
             partial(retune_ptccsd_mode_pair_sampling, tuning_cfg=component_tuning)

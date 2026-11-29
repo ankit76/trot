@@ -77,15 +77,18 @@ class QmcRuntime:
             raise ValueError("Pass runtime or separate Hamiltonian/context inputs, not both.")
         if self.ham_data is None:
             raise RuntimeError("Runtime inputs are unavailable; rebuild the runtime before reuse.")
-        owned_contexts = (self.meas_ctx,)
+        owned_contexts: tuple[Any, ...] = (self.meas_ctx,)
         if len(contexts) == 2:
             owned_contexts += (self.estimator_ctx,)
         if retune or not local_sampling:
             # A repeated run may tune again on the current physical ordering.
             # Clear both samplers' frozen metadata before either tuning stage.
             owned_contexts = tuple(
-                replace(c, model_sampling=None)
-                if getattr(c, "model_sampling", None) is not None else c
+                (
+                    replace(c, model_sampling=None)
+                    if getattr(c, "model_sampling", None) is not None
+                    else c
+                )
                 for c in owned_contexts
             )
             self.update(self.ham_data, self.prop_ctx, owned_contexts)
@@ -215,7 +218,9 @@ def _build_restricted_prop_ctx_from_host(
     )
     chol_flat_dtype = np.float32 if mixed_precision else chol.dtype
     packed_cholesky = _resolve_packed_cholesky(
-        chol, dtype=chol_flat_dtype, packed_cholesky=packed_cholesky,
+        chol,
+        dtype=chol_flat_dtype,
+        packed_cholesky=packed_cholesky,
     )
     if packed_cholesky:
         rows, cols = np.triu_indices(norb)
@@ -650,5 +655,7 @@ def make_runtime_layout(
         and prop_ops_override is None
     )
     if use_host_cisd:
-        return CisdHostRuntimeLayout(mixed_precision=mixed_precision, packed_cholesky=packed_cholesky)
+        return CisdHostRuntimeLayout(
+            mixed_precision=mixed_precision, packed_cholesky=packed_cholesky
+        )
     return DefaultRuntimeLayout(keep_full_chol=keep_full_chol)

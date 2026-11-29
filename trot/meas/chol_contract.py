@@ -1,4 +1,5 @@
 """Bounded-workspace real-Cholesky contractions used during propagation."""
+
 from functools import partial
 
 import jax
@@ -33,7 +34,9 @@ def _contract_local(chol, matrix, *, cfg, model_sharded=False):
         block_r = block.astype(cfg.mixed_real_dtype)
         real = jnp.einsum("gij,ij->g", block_r, matrix_r, optimize="optimal")
         imag = jnp.einsum("gij,ij->g", block_r, matrix_i, optimize="optimal")
-        return real.astype(cfg.mixed_complex_dtype) + imag_unit * imag.astype(cfg.mixed_complex_dtype)
+        return real.astype(cfg.mixed_complex_dtype) + imag_unit * imag.astype(
+            cfg.mixed_complex_dtype
+        )
 
     nchol, batch_size = chol.shape[0], cfg.chol_batch_size
     if nchol <= batch_size:
@@ -50,7 +53,9 @@ def _contract_local(chol, matrix, *, cfg, model_sharded=False):
 
     def body(index, output):
         block = lax.dynamic_slice_in_dim(
-            flat_chol, index * batch_size * row_size, batch_size * row_size,
+            flat_chol,
+            index * batch_size * row_size,
+            batch_size * row_size,
         ).reshape((batch_size,) + chol.shape[1:])
         values = contract(lax.optimization_barrier(block))
         return lax.dynamic_update_slice_in_dim(output, values, index * batch_size, axis=0)

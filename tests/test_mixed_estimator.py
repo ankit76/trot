@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal, Any
 from functools import partial
 import re
 
@@ -97,7 +98,7 @@ def _make_case(
     *,
     n_blocks: int = 25,
     n_eql_blocks: int = 2,
-    error_method: str = "blocking",
+    error_method: Literal["gamma", "blocking"] = "blocking",
 ):
     sys = System(norb=2, nelec=(1, 1), walker_kind="restricted")
     params = QmcParams(
@@ -162,16 +163,25 @@ def _make_case(
     )
 
 
-def _driver_inputs(*, mixed_block_fn=None, **case_options):
-    sys, params, ham, state, guide_ops, guide_meas_ops, guide_prop_ops, estimator_ops = (
-        _make_case(**case_options)
+def _driver_inputs(*, mixed_block_fn=None, **case_options) -> dict[str, Any]:
+    sys, params, ham, state, guide_ops, guide_meas_ops, guide_prop_ops, estimator_ops = _make_case(
+        **case_options
     )
     zero = jnp.asarray(0.0)
     return dict(
-        sys=sys, params=params, ham_data=ham, state=state,
-        guide_data=zero, guide_ops=guide_ops, guide_meas_ops=guide_meas_ops,
-        guide_prop_ops=guide_prop_ops, guide_meas_ctx=zero, guide_prop_ctx=zero,
-        estimator_data=zero, estimator_ops=estimator_ops, estimator_ctx=zero,
+        sys=sys,
+        params=params,
+        ham_data=ham,
+        state=state,
+        guide_data=zero,
+        guide_ops=guide_ops,
+        guide_meas_ops=guide_meas_ops,
+        guide_prop_ops=guide_prop_ops,
+        guide_meas_ctx=zero,
+        guide_prop_ctx=zero,
+        estimator_data=zero,
+        estimator_ops=estimator_ops,
+        estimator_ctx=zero,
         mixed_block_fn=mixed_block_fn or partial(block_mixed_estimator, sr_fn=_identity_sr),
     )
 
@@ -461,7 +471,9 @@ def test_mixed_estimator_cleans_outlier_and_preserves_raw_blocks(tmp_path, error
         np.testing.assert_array_equal(saved["components"], result.estimator_block_components)
         np.testing.assert_array_equal(saved["weights"], result.estimator_block_weights)
         np.testing.assert_array_equal(saved["keep_mask"], result.estimator_block_keep_mask)
-        np.testing.assert_array_equal(saved["proxy_energies"], result.estimator_block_proxy_energies)
+        np.testing.assert_array_equal(
+            saved["proxy_energies"], result.estimator_block_proxy_energies
+        )
         np.testing.assert_array_equal(saved["component_names"], ["left", "right"])
         np.testing.assert_array_equal(saved["diagnostic_estimator_test_diagnostic"], np.arange(25))
         assert saved["n_blocks_completed"] == 25
@@ -480,7 +492,9 @@ def test_mixed_estimator_interruption_leaves_last_reported_raw_samples(tmp_path,
             raise RuntimeError("simulated interruption during the next report")
         return analyze(h0, weights, components, combine_energy, **kwargs)
 
-    monkeypatch.setattr(driver, "_analyze_component_estimator_errors", interrupt_after_saved_outlier)
+    monkeypatch.setattr(
+        driver, "_analyze_component_estimator_errors", interrupt_after_saved_outlier
+    )
     # Saving must be explicitly enabled in the input, with a chosen directory.
     monkeypatch.chdir(tmp_path)
     with pytest.raises(RuntimeError, match="simulated interruption"):

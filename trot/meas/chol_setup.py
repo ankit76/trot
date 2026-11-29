@@ -1,4 +1,5 @@
 """Bounded-workspace Cholesky contractions used only during measurement setup."""
+
 from functools import partial
 
 import jax
@@ -27,7 +28,11 @@ def transform_cholesky(
     This setup policy is independent of production energy batching/precision.
     """
     return _transform_cholesky(
-        chol, left, right, column_slice=column_slice, batch_size=batch_size,
+        chol,
+        left,
+        right,
+        column_slice=column_slice,
+        batch_size=batch_size,
         mesh=cholesky_model_mesh(chol),
     )
 
@@ -51,7 +56,9 @@ def _transform_cholesky(
     if batch_size < 1:
         raise ValueError("batch_size must be positive.")
     local = partial(
-        _transform_local, column_slice=column_slice, batch_size=batch_size,
+        _transform_local,
+        column_slice=column_slice,
+        batch_size=batch_size,
         model_sharded=mesh is not None,
     )
     if mesh is not None:
@@ -65,7 +72,7 @@ def _transform_cholesky(
 def _transform_local(chol, left, right, *, column_slice, batch_size, model_sharded=False):
     def contract(block):
         if column_slice is not None:
-            block = block[:, :, column_slice[0]:column_slice[1]]
+            block = block[:, :, column_slice[0] : column_slice[1]]
         if left is not None:
             block = jnp.einsum("pi,gij->gpj", left, block, optimize="optimal")
         if right is not None:
@@ -76,7 +83,7 @@ def _transform_local(chol, left, right, *, column_slice, batch_size, model_shard
     if n_chol <= batch_size:
         return contract(chol)
     n_rows = chol.shape[1] if left is None else left.shape[0]
-    n_columns = chol.shape[2] if column_slice is None else column_slice[1]-column_slice[0]
+    n_columns = chol.shape[2] if column_slice is None else column_slice[1] - column_slice[0]
     if right is not None:
         n_columns = right.shape[1]
     dtype = jnp.result_type(chol, *(x for x in (left, right) if x is not None))

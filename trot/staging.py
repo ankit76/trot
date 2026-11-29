@@ -20,7 +20,7 @@ from .cc_amplitudes import CcAmplitudes, connected_amplitudes, thouless_referenc
 from .ham.chol import HamBasis
 
 if TYPE_CHECKING:
-    from .cisd_workflow import CcModeConfig, PreparedCisdModes
+    from .cisd_workflow import CcModeConfig, PreparedCisdModes, _ModeRequests
 
 # This file contains staging utilities to convert pyscf mf/cc objects
 # into serializable data classes representing Hamiltonian and trial
@@ -586,6 +586,8 @@ class StagedCc:
             if frozen is not None and not isinstance(frozen, int):
                 raise TypeError("UCCSD trial FNO requires an integer AFQMC frozen-core count.")
             afqmc_frozen = 0 if frozen is None else frozen
+            if cc.t1 is None:
+                raise ValueError("UCCSD singles amplitudes are required to stage frozen orbitals.")
             for spin, (indices, t1) in enumerate(zip(cc_frozen, cc.t1)):
                 ncore_trial, _ = _infer_restricted_trial_freeze_from_cc(
                     cc_frozen=indices,
@@ -870,10 +872,14 @@ def stage(
         StagedInputs containing HamInput, TrialInput, and metadata.
     """
     cache_path = Path(cache).expanduser().resolve() if cache is not None else None
-    selections = dict(
-        guide=guide, guide_modes=guide_modes, estimator_modes=estimator_modes, estimator=estimator,
-        compression=compression, pair_sampling=pair_sampling,
-    )
+    selections: _ModeRequests = {
+        "guide": guide,
+        "guide_modes": guide_modes,
+        "estimator_modes": estimator_modes,
+        "estimator": estimator,
+        "compression": compression,
+        "pair_sampling": pair_sampling,
+    }
     if cache_path is not None and cache_path.exists() and not overwrite:
         return _load_selected(cache_path, derived_trial_key, **selections, persist=True)
     if isinstance(obj, (str, Path)):
@@ -885,7 +891,9 @@ def stage(
         return replace(staged, source_path=cache_path)
     if isinstance(obj, StagedInputs):
         staged = _prepare_stage_modes(
-            obj, **selections, verbose=verbose,
+            obj,
+            **selections,
+            verbose=verbose,
             persist=cache_path is None or obj.source_path == cache_path,
         )
         if cache_path is not None:
@@ -951,14 +959,14 @@ def _saved_cc_options(source):
         return source.meta.get("cc_options")
     if isinstance(source, (str, Path)):
         with h5py.File(Path(source).expanduser(), "r") as handle:
-            return json.loads(handle.attrs["meta_json"]).get("cc_options")
+            return json.loads(_to_json_str(handle.attrs["meta_json"])).get("cc_options")
     return None
 
 
 def _write_cc_options(path, options):
     """Update the run defaults after all requested mode records are available."""
     with h5py.File(path, "r+") as handle:
-        meta = json.loads(handle.attrs["meta_json"])
+        meta = json.loads(_to_json_str(handle.attrs["meta_json"]))
         meta["cc_options"] = options
         handle.attrs["meta_json"] = json.dumps(meta)
 
@@ -967,7 +975,11 @@ def _with_cc_options(staged, policy, *, persist):
     defaults = policy.metadata()
     if defaults is None:
         return staged
-    if persist and staged.source_path is not None and defaults != _saved_cc_options(staged.source_path):
+    if (
+        persist
+        and staged.source_path is not None
+        and defaults != _saved_cc_options(staged.source_path)
+    ):
         _write_cc_options(staged.source_path, defaults)
     if defaults == staged.meta.get("cc_options"):
         return staged
@@ -977,7 +989,9 @@ def _with_cc_options(staged, policy, *, persist):
 def _prepare_stage_modes(staged, *, guide, estimator, verbose, persist=True, **options):
     from .cisd_workflow import _CcOptions, selected_modes
 
-    policy = _CcOptions.resolve(_saved_cc_options(staged), guide=guide, estimator=estimator, **options)
+    policy = _CcOptions.resolve(
+        _saved_cc_options(staged), guide=guide, estimator=estimator, **options
+    )
     selections = policy.selections(guide, estimator)
     if selections["guide_modes"] is not None or selections["estimator_modes"] is not None:
         selected = selected_modes(staged, **selections, verbose=verbose, persist=persist)
@@ -1580,14 +1594,15 @@ def _load_h5(
 
         t_ham = _stage_begin("reading Hamiltonian from cache")
         gham: Any = f["ham"]
+        na, nb = gham["nelec"][:]
         ham = HamInput(
             h0=float(np.array(gham["h0"]).item()),
             h1=np.array(gham["h1"]),
             chol=np.array(gham["chol"]),
-            nelec=tuple(map(int, gham["nelec"][:])),
+            nelec=(int(na), int(nb)),
             norb=int(gham.attrs["norb"]),
             chol_cut=float(gham.attrs["chol_cut"]),
-            frozen=_load_frozen(gham),
+            frozen=cast(int | NDArray, _load_frozen(gham)),
             source_kind=str(gham.attrs["source_kind"]),
             basis=cast(HamBasis, str(gham.attrs["basis"])),
         )
@@ -1623,12 +1638,15 @@ def _read_trial(group, key=None, *, prepared=None, orbitals_only=False):
         }
         if key is None and group.attrs.get("amplitudes") == "connected_iajb":
             data = CcAmplitudes(data)
-    return TrialInput(
-        kind=str(group.attrs["kind"]),
-        data=data,
-        frozen=_load_frozen(group),
-        source_kind=str(group.attrs["source_kind"]),
-    ), representation
+    return (
+        TrialInput(
+            kind=str(group.attrs["kind"]),
+            data=data,
+            frozen=_load_frozen(group),
+            source_kind=str(group.attrs["source_kind"]),
+        ),
+        representation,
+    )
 
 
 def load_trial(path: str | Path) -> TrialInput:

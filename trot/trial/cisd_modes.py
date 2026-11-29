@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .ptccsd_modes import PtccsdThoulessModeTrial
 
 import jax
 import jax.numpy as jnp
@@ -16,7 +19,6 @@ from .mode_factorization import (
     dense_symmetric_eigh,
     format_dense_memory_selection,
 )
-
 
 ModeSolver = Literal["auto", "dense", "lanczos"]
 
@@ -169,17 +171,14 @@ def factorize_cisd_k_modes(
                 raise
             selected_solver = "lanczos"
             if verbose:
-                print(
-                    "[modes] dense diagonalization raised MemoryError; "
-                    "retrying with Lanczos"
-                )
+                print("[modes] dense diagonalization raised MemoryError; " "retrying with Lanczos")
     if selected_solver == "lanczos":
         from scipy.sparse.linalg import LinearOperator, eigsh
 
         operator = LinearOperator(
             shape=kernel.shape,
-            matvec=lambda vector: kernel @ vector,
-            matmat=lambda vectors: kernel @ vectors,
+            matvec=lambda vector: kernel @ vector,  # pyright: ignore[reportCallIssue]
+            matmat=lambda vectors: kernel @ vectors,  # pyright: ignore[reportCallIssue]
             dtype=np.dtype(np.float64),
         )
         requested_rank = min(max(lanczos_initial_rank, minimum_rank), pair_dim - 1)
@@ -195,7 +194,7 @@ def factorize_cisd_k_modes(
                 operator,
                 k=requested_rank,
                 which="LM",
-                tol=lanczos_tol,
+                tol=lanczos_tol,  # pyright: ignore[reportArgumentType]  # SciPy accepts float tolerances.
                 maxiter=lanczos_maxiter,
                 v0=v0,
             )
@@ -253,9 +252,7 @@ def factorize_cisd_k_modes(
     )
     retained_norm_sq = float(np.vdot(eigenvalues, eigenvalues).real)
     discarded_norm_fraction = (
-        float(np.sqrt(max(0.0, full_norm_sq - retained_norm_sq)) / full_norm)
-        if full_norm
-        else 0.0
+        float(np.sqrt(max(0.0, full_norm_sq - retained_norm_sq)) / full_norm) if full_norm else 0.0
     )
     if verbose:
         print(
@@ -348,7 +345,9 @@ class CisdModeTrial(_CisdSpace):
         )
 
 
-def mode_projections(trial_data: CisdModeTrial, matrix: jax.Array) -> jax.Array:
+def mode_projections(
+    trial_data: CisdModeTrial | PtccsdThoulessModeTrial, matrix: jax.Array
+) -> jax.Array:
     """Return ``V.T @ matrix``"""
     if matrix.shape != (trial_data.nocc, trial_data.nvir):
         raise ValueError(
@@ -367,7 +366,7 @@ def mode_projections(trial_data: CisdModeTrial, matrix: jax.Array) -> jax.Array:
 
 
 def mode_quadratic(
-    trial_data: CisdModeTrial,
+    trial_data: CisdModeTrial | PtccsdThoulessModeTrial,
     matrix: jax.Array,
     projections: jax.Array | None = None,
 ) -> jax.Array:

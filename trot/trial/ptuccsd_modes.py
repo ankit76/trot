@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Mapping, Literal
 
 import jax
 import jax.numpy as jnp
@@ -116,9 +116,7 @@ class PtuccsdThoulessModeTrial:
                 f"got {self.mo_coeff_b.shape}."
             )
         if self.eigenvalues.ndim != 1:
-            raise ValueError(
-                f"eigenvalues must have rank 1, got shape {self.eigenvalues.shape}."
-            )
+            raise ValueError(f"eigenvalues must have rank 1, got shape {self.eigenvalues.shape}.")
         if self.modes.ndim != 2:
             raise ValueError(f"modes must have rank 2, got shape {self.modes.shape}.")
         if (
@@ -225,12 +223,8 @@ def mode_apply(
     if not jnp.issubdtype(projections.dtype, jnp.complexfloating):
         applied = jnp.einsum("r,rp->p", weighted, trial_data.modes, optimize="optimal")
     else:
-        applied_r = jnp.einsum(
-            "r,rp->p", jnp.real(weighted), trial_data.modes, optimize="optimal"
-        )
-        applied_i = jnp.einsum(
-            "r,rp->p", jnp.imag(weighted), trial_data.modes, optimize="optimal"
-        )
+        applied_r = jnp.einsum("r,rp->p", jnp.real(weighted), trial_data.modes, optimize="optimal")
+        applied_i = jnp.einsum("r,rp->p", jnp.imag(weighted), trial_data.modes, optimize="optimal")
         applied = applied_r.astype(jnp.complex128)
         applied += 1.0j * applied_i.astype(jnp.complex128)
 
@@ -251,9 +245,7 @@ def mode_quadratic(
     if projections is None:
         projections = mode_projections(trial_data, matrix_a, matrix_b)
     dtype = (
-        jnp.complex128
-        if jnp.issubdtype(projections.dtype, jnp.complexfloating)
-        else jnp.float64
+        jnp.complex128 if jnp.issubdtype(projections.dtype, jnp.complexfloating) else jnp.float64
     )
     return 0.5 * jnp.sum(
         trial_data.eigenvalues.astype(jnp.float64) * projections * projections,
@@ -401,7 +393,7 @@ def _t2_to_iajb(t2: np.ndarray, layout: str) -> np.ndarray:
 
 
 def make_ptuccsd_thouless_mode_trial_data(
-    data: dict,
+    data: Mapping[str, Any],
     sys: System | None = None,
     *,
     mixed_precision: bool = True,
@@ -443,7 +435,8 @@ def make_ptuccsd_thouless_mode_trial_data(
     nob = int(mo_t_b.shape[1])
     norb = int(mo_t_a.shape[0])
     if "nvir_t_outer" in data:
-        nvir_t_outer = tuple(int(x) for x in data["nvir_t_outer"])
+        outer_a, outer_b = data["nvir_t_outer"]
+        nvir_t_outer = (int(outer_a), int(outer_b))
     elif "t1a" in data and "t1b" in data:
         nvir_t_outer = (
             norb - noa - np.shape(data["t1a"])[1],
@@ -465,9 +458,7 @@ def make_ptuccsd_thouless_mode_trial_data(
             raise ValueError("PT-UCCSD mode eigenvalues must be real.")
         eigenvalues = np.asarray(eigenvalues_raw, dtype=np.float64)
         if eigenvalues.ndim != 1:
-            raise ValueError(
-                f"eigenvalues must have rank 1, got shape {eigenvalues.shape}."
-            )
+            raise ValueError(f"eigenvalues must have rank 1, got shape {eigenvalues.shape}.")
         rank = int(eigenvalues.shape[0])
         if "modes" in data:
             modes = np.asarray(data["modes"])

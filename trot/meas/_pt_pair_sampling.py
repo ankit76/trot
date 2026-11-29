@@ -65,7 +65,9 @@ def configure_pair_sampling(meas_ctx, sampling, guide_scores, *, n_chol):
     """Attach an exact head and strictly positive fixed tail proposal."""
 
     if meas_ctx.model_sampling is not None:
-        raise ValueError("Local Cholesky sampling requires a frozen guide; rebuild the context to reconfigure.")
+        raise ValueError(
+            "Local Cholesky sampling requires a frozen guide; rebuild the context to reconfigure."
+        )
     scores = jnp.asarray(guide_scores, dtype=jnp.float64)
     if scores.shape != (n_chol,):
         raise ValueError(f"guide_scores must have shape {(n_chol,)}, got {scores.shape}.")
@@ -100,8 +102,17 @@ def configure_pair_sampling(meas_ctx, sampling, guide_scores, *, n_chol):
 
 
 def head_moments(
-    common, chol_indices, ham_data, meas_ctx, trial_data, *, terms_fn, n_walker_chunks,
-    chol_batch_size, theta_reference, compute_projection_moments,
+    common,
+    chol_indices,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    terms_fn,
+    n_walker_chunks,
+    chol_batch_size,
+    theta_reference,
+    compute_projection_moments,
 ):
     """Sum the exact head in batches, optionally accumulating its projection moments.
 
@@ -158,7 +169,13 @@ def head_moments(
 
 
 def _walker_proposal(
-    estimator_weights, estimator_weight, valid, head_real_sq, head_imag_sq, head_real_imag, sampling,
+    estimator_weights,
+    estimator_weight,
+    valid,
+    head_real_sq,
+    head_imag_sq,
+    head_real_imag,
+    sampling,
 ):
     """Mix absolute walker weights with the real projected head score if requested."""
     abs_weights = jnp.abs(estimator_weights).astype(jnp.float64)
@@ -173,9 +190,7 @@ def _walker_proposal(
     if sampling.walker_guide_policy != "head_rms":
         return abs_weight_prob, abs_weight_sum
 
-    estimator_weight_safe = jnp.where(
-        estimator_weight == 0.0, 1.0, estimator_weight
-    )
+    estimator_weight_safe = jnp.where(estimator_weight == 0.0, 1.0, estimator_weight)
     normalized_weights = estimator_weights / estimator_weight_safe
     normalized_real = jnp.real(normalized_weights).astype(jnp.float64)
     normalized_imag = jnp.imag(normalized_weights).astype(jnp.float64)
@@ -204,8 +219,18 @@ def _walker_proposal(
 
 
 def sample_block_components(
-    walkers, candidate_weights, rng_key, n_chunks, ham_data, meas_ctx, trial_data,
-    *, common_fn, terms_fn, pair_fn, context_specs_fn,
+    walkers,
+    candidate_weights,
+    rng_key,
+    n_chunks,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    common_fn,
+    terms_fn,
+    pair_fn,
+    context_specs_fn,
 ) -> BlockComponentEstimate:
     """Estimate the block PT component numerator with an exact denominator.
 
@@ -221,8 +246,7 @@ def sample_block_components(
     n_walkers = int(walkers.shape[0])
     if candidate_weights.shape != (n_walkers,):
         raise ValueError(
-            f"candidate_weights must have shape {(n_walkers,)}, got "
-            f"{candidate_weights.shape}."
+            f"candidate_weights must have shape {(n_walkers,)}, got " f"{candidate_weights.shape}."
         )
 
     common = wk.vmap_chunked(
@@ -233,31 +257,39 @@ def sample_block_components(
 
     finite_common = jnp.ones((n_walkers,), dtype=jnp.bool_)
     for value in tree_util.tree_leaves(common):
-        finite_common = finite_common & jnp.all(
-            jnp.isfinite(value.reshape(n_walkers, -1)), axis=1
-        )
+        finite_common = finite_common & jnp.all(jnp.isfinite(value.reshape(n_walkers, -1)), axis=1)
     finite_weights = jnp.isfinite(candidate_weights)
     preliminary_valid = finite_common & finite_weights
     preliminary_weights = jnp.where(preliminary_valid, candidate_weights, 0.0)
     preliminary_weight = jnp.sum(preliminary_weights)
-    preliminary_weight_safe = jnp.where(
-        preliminary_weight == 0.0, 1.0, preliminary_weight
-    )
+    preliminary_weight_safe = jnp.where(preliminary_weight == 0.0, 1.0, preliminary_weight)
     theta_reference = jnp.sum(preliminary_weights * common.theta)
     theta_reference /= preliminary_weight_safe
     theta_reference = jnp.where(preliminary_weight == 0.0, 0.0, theta_reference)
 
     if meas_ctx.model_sampling is not None:
         head_sum, head_real_sq, head_imag_sq, head_real_imag = local_cholesky_component_head(
-            common, theta_reference, ham_data, meas_ctx, trial_data,
-            terms_fn=terms_fn, project_fn=project_first_order_energy_terms,
-            context_specs_fn=context_specs_fn, n_chunks=n_chunks,
+            common,
+            theta_reference,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            terms_fn=terms_fn,
+            project_fn=project_first_order_energy_terms,
+            context_specs_fn=context_specs_fn,
+            n_chunks=n_chunks,
         )
     else:
         head_sum, head_real_sq, head_imag_sq, head_real_imag = head_moments(
-            common, meas_ctx.chol_head_indices, ham_data, meas_ctx, trial_data,
-            terms_fn=terms_fn, n_walker_chunks=n_chunks,
-            chol_batch_size=sampling.head_chol_batch_size, theta_reference=theta_reference,
+            common,
+            meas_ctx.chol_head_indices,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            terms_fn=terms_fn,
+            n_walker_chunks=n_chunks,
+            chol_batch_size=sampling.head_chol_batch_size,
+            theta_reference=theta_reference,
             compute_projection_moments=(sampling.walker_guide_policy == "head_rms"),
         )
     exact_components = jnp.stack(
@@ -277,7 +309,12 @@ def sample_block_components(
     numerator = jnp.sum(estimator_weights[:, None] * safe_components, axis=0)
 
     walker_prob, abs_weight_sum = _walker_proposal(
-        estimator_weights, estimator_weight, valid, head_real_sq, head_imag_sq, head_real_imag,
+        estimator_weights,
+        estimator_weight,
+        valid,
+        head_real_sq,
+        head_imag_sq,
+        head_real_imag,
         sampling,
     )
     diagnostics: dict[str, jax.Array] = {
@@ -296,12 +333,8 @@ def sample_block_components(
     tail_size = int(meas_ctx.chol_tail_indices.shape[0])
     if tail_size == 0:
         if sampling.track_half_sample_diagnostic:
-            diagnostics[d_pt_component_sampling_noise_real] = jnp.asarray(
-                0.0, dtype=jnp.float64
-            )
-            diagnostics[d_pt_component_sampling_noise_imag] = jnp.asarray(
-                0.0, dtype=jnp.float64
-            )
+            diagnostics[d_pt_component_sampling_noise_real] = jnp.asarray(0.0, dtype=jnp.float64)
+            diagnostics[d_pt_component_sampling_noise_imag] = jnp.asarray(0.0, dtype=jnp.float64)
         return BlockComponentEstimate(
             weight=estimator_weight,
             numerator=numerator,
@@ -339,10 +372,7 @@ def sample_block_components(
         importance_samples = (
             estimator_weights[sample_walker, None]
             * component_terms
-            / (
-                walker_prob[sample_walker, None]
-                * meas_ctx.chol_tail_prob[sample_chol_rel, None]
-            )
+            / (walker_prob[sample_walker, None] * meas_ctx.chol_tail_prob[sample_chol_rel, None])
         )
         tail_numerator = jnp.mean(importance_samples, axis=0)
         if not sampling.track_half_sample_diagnostic:
@@ -358,30 +388,33 @@ def sample_block_components(
     zero_tail = jnp.zeros((2,), dtype=numerator.dtype)
     if meas_ctx.model_sampling is not None:
         tail_numerator, half_difference = local_cholesky_tail(
-            common, estimator_weights, walker_prob, rng_key, ham_data, meas_ctx, trial_data,
+            common,
+            estimator_weights,
+            walker_prob,
+            rng_key,
+            ham_data,
+            meas_ctx,
+            trial_data,
             pair_fn=pair_fn,
-            context_specs_fn=context_specs_fn, n_chunks=n_chunks, components=True,
+            context_specs_fn=context_specs_fn,
+            n_chunks=n_chunks,
+            components=True,
         )
     else:
         tail_numerator, half_difference = jax.lax.cond(
-            abs_weight_sum > 0.0, sample_tail, lambda key: (zero_tail, zero_tail), rng_key,
+            abs_weight_sum > 0.0,
+            sample_tail,
+            lambda key: (zero_tail, zero_tail),
+            rng_key,
         )
     numerator = numerator.at[1:].add(tail_numerator)
     if sampling.track_half_sample_diagnostic:
-        estimator_weight_safe = jnp.where(
-            estimator_weight == 0.0, 1.0, estimator_weight
-        )
+        estimator_weight_safe = jnp.where(estimator_weight == 0.0, 1.0, estimator_weight)
         normalized_difference = half_difference / estimator_weight_safe
         theta_mean = numerator[0] / estimator_weight_safe
-        energy_difference = project_first_order_energy_terms(
-            theta_mean, normalized_difference
-        )
-        diagnostics[d_pt_component_sampling_noise_real] = jnp.real(
-            energy_difference
-        )
-        diagnostics[d_pt_component_sampling_noise_imag] = jnp.imag(
-            energy_difference
-        )
+        energy_difference = project_first_order_energy_terms(theta_mean, normalized_difference)
+        diagnostics[d_pt_component_sampling_noise_real] = jnp.real(energy_difference)
+        diagnostics[d_pt_component_sampling_noise_imag] = jnp.imag(energy_difference)
     return BlockComponentEstimate(
         weight=estimator_weight,
         numerator=numerator,
@@ -390,8 +423,18 @@ def sample_block_components(
 
 
 def stream_population_statistics(
-    walkers, candidate_weights, ham_data, meas_ctx, trial_data, *, common_batch, term_batch,
-    n_walker_chunks, chol_batch_size, stats_type, label,
+    walkers,
+    candidate_weights,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    common_batch,
+    term_batch,
+    n_walker_chunks,
+    chol_batch_size,
+    stats_type,
+    label,
 ):
     """Stream real projected residual moments without storing all pairs."""
 
@@ -408,8 +451,7 @@ def stream_population_statistics(
         raise ValueError(f"{label} calibration requires at least one Cholesky vector.")
     if candidate_weights.shape != (n_walkers,):
         raise ValueError(
-            f"candidate_weights must have shape {(n_walkers,)}, got "
-            f"{candidate_weights.shape}."
+            f"candidate_weights must have shape {(n_walkers,)}, got " f"{candidate_weights.shape}."
         )
 
     candidate_np = np.asarray(jax.device_get(candidate_weights), dtype=np.complex128)
@@ -489,9 +531,7 @@ def stream_population_statistics(
                 meas_ctx,
                 trial_data,
             )
-            terms_np = np.asarray(jax.device_get(terms), dtype=np.complex128)[
-                :, :valid_chol, :
-            ]
+            terms_np = np.asarray(jax.device_get(terms), dtype=np.complex128)[:, :valid_chol, :]
             terms_np = np.where(batch_prob[:, None, None] > 0.0, terms_np, 0.0)
             component_sum += np.sum(terms_np, axis=1, dtype=np.complex128)
             effective = project_first_order_energy_terms(theta_reference, terms_np)
@@ -559,9 +599,7 @@ def average_population_statistics(population_stats, *, stats_type):
     if not population_stats:
         raise ValueError("population_stats must be nonempty.")
     population_means = np.stack([stats.term_means for stats in population_stats])
-    population_seconds = np.stack(
-        [stats.term_second_moments for stats in population_stats]
-    )
+    population_seconds = np.stack([stats.term_second_moments for stats in population_stats])
     exact_energies = np.asarray(
         [stats.exact_block_energy_ha for stats in population_stats], dtype=np.float64
     )
@@ -571,9 +609,7 @@ def average_population_statistics(population_stats, *, stats_type):
         term_second_moments=second_moments,
         rms_scores=np.sqrt(np.maximum(second_moments, 0.0)),
         exact_block_energy_ha=float(exact_energies[-1]),
-        phase_coherence=float(
-            np.mean([stats.phase_coherence for stats in population_stats])
-        ),
+        phase_coherence=float(np.mean([stats.phase_coherence for stats in population_stats])),
         wall_seconds=float(sum(stats.wall_seconds for stats in population_stats)),
         population_term_means=population_means,
         population_term_second_moments=population_seconds,
@@ -582,8 +618,17 @@ def average_population_statistics(population_stats, *, stats_type):
 
 
 def select_pair_sampling(
-    stats, cfg, *, n_walkers, reference_guide_scores, calibration_std_ha, calibration_source,
-    final_error_target_ha, n_blocks, sampling_type, result_type,
+    stats,
+    cfg,
+    *,
+    n_walkers,
+    reference_guide_scores,
+    calibration_std_ha,
+    calibration_source,
+    final_error_target_ha,
+    n_blocks,
+    sampling_type,
+    result_type,
 ):
     """Select a head size and tail pair budget from the projected residual moments."""
     cisd_stats = CisdModePopulationStats(
@@ -630,14 +675,30 @@ def select_pair_sampling(
 
 
 def retune_pair_sampling(
-    state, params, ham_data, estimator_ctx, trial_data, *, guide_data, guide_meas_ops,
-    reference_overlap, advance_blocks, tuning_cfg, target_error, stream_statistics,
-    average_statistics, select_sampling, configure_sampling, label,
+    state,
+    params,
+    ham_data,
+    estimator_ctx,
+    trial_data,
+    *,
+    guide_data,
+    guide_meas_ops,
+    reference_overlap,
+    advance_blocks,
+    tuning_cfg,
+    target_error,
+    stream_statistics,
+    average_statistics,
+    select_sampling,
+    configure_sampling,
+    label,
 ) -> BlockComponentRetuneResult:
     """Tune the real projected residual variance and install a production sampler."""
 
     if estimator_ctx.model_sampling is not None:
-        raise ValueError("Local Cholesky sampling requires frozen settings (no automatic retuning).")
+        raise ValueError(
+            "Local Cholesky sampling requires frozen settings (no automatic retuning)."
+        )
     if tuning_cfg.tuning_population_count < 2 and tuning_cfg.target_tail_std_ha is None:
         raise ValueError(
             f"{label} pair tuning requires at least two deterministic calibration "

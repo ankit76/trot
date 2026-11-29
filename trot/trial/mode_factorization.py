@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 from scipy import linalg as scipy_linalg
 
-
 DENSE_MEMORY_BUDGET_FRACTION = 0.8
 DENSE_WORKSPACE_MATRIX_FACTOR = 6
 DENSE_EIGH_DRIVER = "evr"
@@ -185,9 +184,7 @@ def auto_dense_is_memory_safe(dimension: int) -> tuple[bool, int, int | None]:
 
 def format_dense_memory_selection(dimension: int) -> tuple[bool, str]:
     memory_safe, estimate, available = auto_dense_is_memory_safe(dimension)
-    workspace_safe, lwork, liwork, integer_kind = dense_eigh_workspace_index_safe(
-        dimension
-    )
+    workspace_safe, lwork, liwork, integer_kind = dense_eigh_workspace_index_safe(dimension)
     available_text = f"{available / 1024**3:.3f} GiB" if available is not None else "unknown"
     message = (
         f"peak_increment={estimate / 1024**3:.3f} GiB, "

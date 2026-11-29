@@ -461,9 +461,7 @@ def _force_bias_kernel_rw_rh_with_apply(
 ) -> jax.Array:
     """Combined-K UCISD force bias with a selectable kernel backend."""
     base = meas_ctx.base
-    green_a, green_b, greenp_a, greenp_b = _greens_restricted(
-        walker, trial_data, compact_rows=True
-    )
+    green_a, green_b, greenp_a, greenp_b = _greens_restricted(walker, trial_data, compact_rows=True)
     noa, nob = trial_data.nocc
     green_occ_a = green_a[:, noa : noa + trial_data.nvir[0]]
     green_occ_b = green_b[:, nob : nob + trial_data.nvir[1]]
@@ -664,8 +662,9 @@ def k_energy_rw_rh(
     if meas_ctx.base.cfg.memory_mode == "low":
         # Use the existing bounded Cholesky contraction on K's three spin blocks.
         noa, nob = trial_data.nocc
-        return energy_kernel_uw_rh((walker[:, :noa], walker[:, :nob]), ham_data,
-                                  meas_ctx.base, trial_data.as_spin_blocks())
+        return energy_kernel_uw_rh(
+            (walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx.base, trial_data.as_spin_blocks()
+        )
     common = _ucisd_k_energy_common(walker, ham_data, meas_ctx, trial_data)
     chol_terms = _ucisd_k_chol_terms(common, ham_data, meas_ctx, trial_data)
     return common.base + jnp.sum(chol_terms, dtype=jnp.complex128)

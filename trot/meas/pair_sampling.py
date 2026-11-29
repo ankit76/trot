@@ -1,10 +1,11 @@
 """Sampling helpers for local walker, Cholesky, or joint mesh strata."""
+
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Callable, TypeVar, Union
+from typing import Callable, TypeVar, Union, cast
 
 import jax
 import jax.numpy as jnp
@@ -15,18 +16,22 @@ from .. import walkers as wk
 from ..ham.chol import HamChol
 from ..sharding import CholeskyLayout, replicate
 
-
 _Cfg = TypeVar("_Cfg")
 InitialSampling = Union[_Cfg, Callable[[int], _Cfg]]
 
 
 def sampling_for_hamiltonian(choice: InitialSampling[_Cfg] | None, ham: HamChol) -> _Cfg | None:
     """Resolve a standalone role's equilibration head when the Hamiltonian is attached."""
-    return choice(int(ham.chol.shape[0])) if callable(choice) else choice
+    if callable(choice):
+        return cast(Callable[[int], _Cfg], choice)(int(ham.chol.shape[0]))
+    return choice
 
 
-@partial(jax.tree_util.register_dataclass,
-         data_fields=["head_indices", "head_valid", "tail_prob"], meta_fields=["mesh"])
+@partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["head_indices", "head_valid", "tail_prob"],
+    meta_fields=["mesh"],
+)
 @dataclass(frozen=True)
 class ModelPairSamplingData:
     """Small, explicitly placed sampler metadata for a frozen Cholesky layout."""
@@ -47,8 +52,11 @@ def with_local_cholesky_sampling(meas_ctx, layout: CholeskyLayout, mesh: Mesh):
     """
     if "model" not in mesh.axis_names or mesh.shape["model"] != layout.n_model:
         raise ValueError("Local Cholesky sampling requires matching model shards.")
-    sampling = (meas_ctx.component_sampling if hasattr(meas_ctx, "component_sampling")
-                else meas_ctx.energy_sampling)
+    sampling = (
+        meas_ctx.component_sampling
+        if hasattr(meas_ctx, "component_sampling")
+        else meas_ctx.energy_sampling
+    )
     if sampling is None or getattr(sampling, "sample_local_walkers", False):
         raise ValueError("Use pair sampling with sample_local_walkers=False for a Cholesky layout.")
     if sampling.chol_head_size != layout.head_indices.size:
@@ -58,23 +66,36 @@ def with_local_cholesky_sampling(meas_ctx, layout: CholeskyLayout, mesh: Mesh):
     minimum = 2 if sampling.track_half_sample_diagnostic else 1
     n_strata = layout.n_model * mesh.shape.get("data", 1)
     if layout.tail_indices.size and sampling.pair_sample_size < minimum * n_strata:
-        raise ValueError(f"Local Cholesky sampling requires at least {minimum} pairs per mesh stratum.")
+        raise ValueError(
+            f"Local Cholesky sampling requires at least {minimum} pairs per mesh stratum."
+        )
     sh = NamedSharding(mesh, P("model"))
     data = ModelPairSamplingData(
         jax.device_put(layout.local_head_indices, sh),
         jax.device_put(layout.local_head_valid, sh),
-        jax.device_put(layout.local_tail_prob, sh), mesh,
+        jax.device_put(layout.local_tail_prob, sh),
+        mesh,
     )
-    return replace(meas_ctx, model_sampling=data,
+    return replace(
+        meas_ctx,
+        model_sampling=data,
         chol_head_indices=replicate(layout.head_indices, mesh),
         chol_tail_indices=replicate(layout.tail_indices, mesh),
-        chol_tail_prob=replicate(layout.tail_prob, mesh))
+        chol_tail_prob=replicate(layout.tail_prob, mesh),
+    )
 
 
 def _model_context_specs(meas_ctx, context_specs_fn):
     specs = context_specs_fn(meas_ctx)
-    return replace(specs, model_sampling=replace(specs.model_sampling,
-        head_indices=P("model"), head_valid=P("model"), tail_prob=P("model")))
+    return replace(
+        specs,
+        model_sampling=replace(
+            specs.model_sampling,
+            head_indices=P("model"),
+            head_valid=P("model"),
+            tail_prob=P("model"),
+        ),
+    )
 
 
 def _local_cholesky_axes(mesh):
@@ -84,15 +105,19 @@ def _local_cholesky_axes(mesh):
     return ("model",), P()
 
 
-def local_cholesky_head(common, ham_data, meas_ctx, trial_data, *, terms_fn, context_specs_fn, n_chunks):
+def local_cholesky_head(
+    common, ham_data, meas_ctx, trial_data, *, terms_fn, context_specs_fn, n_chunks
+):
     """Sum local head terms and squared real terms before global guard/proposal construction."""
     data = meas_ctx.model_sampling
     if data is None:
         raise ValueError("Missing local Cholesky sampler metadata.")
     axes, walker_spec = _local_cholesky_axes(data.mesh)
     if data.head_indices.shape[1] == 0:
-        return (jnp.zeros_like(common.base, dtype=jnp.complex128),
-                jnp.zeros_like(common.base.real, dtype=jnp.float64))
+        return (
+            jnp.zeros_like(common.base, dtype=jnp.complex128),
+            jnp.zeros_like(common.base.real, dtype=jnp.float64),
+        )
     limit = meas_ctx.energy_sampling.head_chol_batch_size
     width = data.head_indices.shape[1]
     batch = min(limit, width) if limit > 0 else width
@@ -106,29 +131,49 @@ def local_cholesky_head(common, ham_data, meas_ctx, trial_data, *, terms_fn, con
         indices = jnp.pad(indices, (0, pad)).reshape(-1, batch)
         valid = jnp.pad(valid, (0, pad)).reshape(-1, batch)
         # The carry varies over both local walkers and local Choleskies.
-        zero = (jnp.zeros_like(indices, shape=common.base.shape, dtype=jnp.complex128)
-                + jnp.zeros_like(common.base, dtype=jnp.complex128))
+        zero = jnp.zeros_like(
+            indices, shape=common.base.shape, dtype=jnp.complex128
+        ) + jnp.zeros_like(common.base, dtype=jnp.complex128)
 
         def step(carry, xs):
             idx, keep = xs
             terms = terms_fn(common, idx, h, ctx, trial, n_chunks=n_chunks)
             terms = jnp.where(keep[None, :], terms, 0.0)
             total, squared = carry
-            return (total + jnp.sum(terms, axis=1, dtype=jnp.complex128),
-                    squared + jnp.sum(terms.real.astype(jnp.float64)**2, axis=1)), None
+            return (
+                total + jnp.sum(terms, axis=1, dtype=jnp.complex128),
+                squared + jnp.sum(terms.real.astype(jnp.float64) ** 2, axis=1),
+            ), None
 
         (total, squared), _ = lax.scan(step, (zero, zero.real), (indices, valid))
         return lax.psum(total, "model"), lax.psum(squared, "model")
 
     return jax.shard_map(
-        local, mesh=data.mesh, axis_names=set(axes),
-        in_specs=(walker_spec, (P(), P(), P("model")), _model_context_specs(meas_ctx, context_specs_fn), P()),
+        local,
+        mesh=data.mesh,
+        axis_names=set(axes),
+        in_specs=(
+            walker_spec,
+            (P(), P(), P("model")),
+            _model_context_specs(meas_ctx, context_specs_fn),
+            P(),
+        ),
         out_specs=(walker_spec, walker_spec),
     )(common, (ham_data.h0, ham_data.h1, ham_data.chol), meas_ctx, trial_data)
 
 
-def local_cholesky_component_head(common, theta_reference, ham_data, meas_ctx, trial_data,
-                                  *, terms_fn, project_fn, context_specs_fn, n_chunks):
+def local_cholesky_component_head(
+    common,
+    theta_reference,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    terms_fn,
+    project_fn,
+    context_specs_fn,
+    n_chunks,
+):
     """Reduce exact PT head components and their complex projection moments.
 
     Project each Cholesky term using the global theta reference before summing
@@ -156,8 +201,9 @@ def local_cholesky_component_head(common, theta_reference, ham_data, meas_ctx, t
         valid = jnp.pad(valid, (0, pad)).reshape(-1, batch)
         # Determine the shape inside the map: only this data shard's walkers.
         local_shape = (common.theta.shape[0], 2)
-        total = (jnp.zeros_like(indices, shape=local_shape, dtype=jnp.complex128)
-                 + jnp.zeros_like(common.theta, shape=local_shape, dtype=jnp.complex128))
+        total = jnp.zeros_like(indices, shape=local_shape, dtype=jnp.complex128) + jnp.zeros_like(
+            common.theta, shape=local_shape, dtype=jnp.complex128
+        )
         moment = total[:, 0].real
 
         def step(carry, xs):
@@ -178,14 +224,34 @@ def local_cholesky_component_head(common, theta_reference, ham_data, meas_ctx, t
         return jax.tree.map(lambda a: lax.psum(a, "model"), sums)
 
     return jax.shard_map(
-        local, mesh=data.mesh, axis_names=set(axes),
-        in_specs=(walker_spec, P(), (P(), P(), P("model")), _model_context_specs(meas_ctx, context_specs_fn), P()),
+        local,
+        mesh=data.mesh,
+        axis_names=set(axes),
+        in_specs=(
+            walker_spec,
+            P(),
+            (P(), P(), P("model")),
+            _model_context_specs(meas_ctx, context_specs_fn),
+            P(),
+        ),
         out_specs=(walker_spec, walker_spec, walker_spec, walker_spec),
     )(common, theta_reference, (ham_data.h0, ham_data.h1, ham_data.chol), meas_ctx, trial_data)
 
 
-def local_cholesky_tail(common, pi, q, rng_key, ham_data, meas_ctx, trial_data,
-                        *, pair_fn, context_specs_fn, n_chunks, components=False):
+def local_cholesky_tail(
+    common,
+    pi,
+    q,
+    rng_key,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    pair_fn,
+    context_specs_fn,
+    n_chunks,
+    components=False,
+):
     """Unbiased local-tail strata with a fixed total budget across both mesh axes.
 
     Condition q on this data shard and p on this model shard. Average
@@ -208,7 +274,9 @@ def local_cholesky_tail(common, pi, q, rng_key, ham_data, meas_ctx, trial_data,
     axes, walker_spec = _local_cholesky_axes(data.mesh)
     minimum = 2 if sampling.track_half_sample_diagnostic else 1
     if sampling.pair_sample_size < minimum * n_strata:
-        raise ValueError(f"Local Cholesky sampling requires at least {minimum} pairs per mesh stratum.")
+        raise ValueError(
+            f"Local Cholesky sampling requires at least {minimum} pairs per mesh stratum."
+        )
     base_count, rem = divmod(sampling.pair_sample_size, n_strata)
     capacity = base_count + bool(rem)
     dtype = jnp.complex128 if components else jnp.float64
@@ -230,10 +298,14 @@ def local_cholesky_tail(common, pi, q, rng_key, ham_data, meas_ctx, trial_data,
             iw = _sample_indices(kw, qd, capacity)
             ig = _sample_indices(kg, pd, capacity)
             walker_batch = math.ceil(pi.size / n_chunks)
-            terms = pair_fn(common, iw, ig, h, ctx, trial,
-                            n_chunks=math.ceil(capacity / walker_batch))
-            values = (pi[iw, None] * terms / (qd[iw, None] * pd[ig, None]) if components
-                      else pi[iw] * terms.real / (qd[iw] * pd[ig]))
+            terms = pair_fn(
+                common, iw, ig, h, ctx, trial, n_chunks=math.ceil(capacity / walker_batch)
+            )
+            values = (
+                pi[iw, None] * terms / (qd[iw, None] * pd[ig, None])
+                if components
+                else pi[iw] * terms.real / (qd[iw] * pd[ig])
+            )
             indices = jnp.arange(capacity)
             if components:
                 indices = indices[:, None]
@@ -243,21 +315,40 @@ def local_cholesky_tail(common, pi, q, rng_key, ham_data, meas_ctx, trial_data,
             if sampling.track_half_sample_diagnostic:
                 first, second = count // 2, count - count // 2
                 a = jnp.sum(jnp.where(indices < first, values, 0.0), axis=0, dtype=dtype) / first
-                b = jnp.sum(jnp.where(valid & (indices >= first), values, 0.0), axis=0, dtype=dtype) / second
+                b = (
+                    jnp.sum(jnp.where(valid & (indices >= first), values, 0.0), axis=0, dtype=dtype)
+                    / second
+                )
                 noise = jnp.sqrt(first.astype(jnp.float64) * second) / count * (a - b)
             return jnp.stack((estimate, noise))
 
         # Complex weights may cancel exactly while the numerator is nonzero.
         active_weight = jnp.sum(jnp.abs(pi)) if components else jnp.sum(pi)
-        result = lax.cond((mass > 0) & (active_weight > 0), evaluate,
-            lambda _: (jnp.zeros_like(p, shape=result_shape, dtype=dtype)
-                       + jnp.zeros_like(pi, shape=result_shape, dtype=dtype)), operand=None)
+        result = lax.cond(
+            (mass > 0) & (active_weight > 0),
+            evaluate,
+            lambda _: (
+                jnp.zeros_like(p, shape=result_shape, dtype=dtype)
+                + jnp.zeros_like(pi, shape=result_shape, dtype=dtype)
+            ),
+            operand=None,
+        )
         return lax.psum(result, axes)
 
     result = jax.shard_map(
-        local, mesh=data.mesh, axis_names=set(axes),
-        in_specs=(walker_spec, walker_spec, walker_spec, P(), (P(), P(), P("model")),
-                  _model_context_specs(meas_ctx, context_specs_fn), P()), out_specs=P(),
+        local,
+        mesh=data.mesh,
+        axis_names=set(axes),
+        in_specs=(
+            walker_spec,
+            walker_spec,
+            walker_spec,
+            P(),
+            (P(), P(), P("model")),
+            _model_context_specs(meas_ctx, context_specs_fn),
+            P(),
+        ),
+        out_specs=P(),
     )(common, pi, q, rng_key, (ham_data.h0, ham_data.h1, ham_data.chol), meas_ctx, trial_data)
     return result[0], result[1]
 
@@ -271,7 +362,7 @@ def _sample_indices(key, probabilities, size):
     """
     cdf = jnp.cumsum(probabilities, dtype=jnp.float64)
     targets = jax.random.uniform(key, (size,), dtype=jnp.float64) * cdf[-1]
-    targets = jnp.minimum(targets, jnp.nextafter(cdf[-1], jnp.asarray(0., dtype=cdf.dtype)))
+    targets = jnp.minimum(targets, jnp.nextafter(cdf[-1], jnp.asarray(0.0, dtype=cdf.dtype)))
 
     def search(_, bounds):
         lo, hi = bounds
@@ -295,37 +386,65 @@ def local_pair_mesh(walkers, enabled):
         return None
     mesh = wk._walker_data_mesh(walkers)
     if mesh is not None and mesh.shape.get("model", 1) != 1:
-        raise ValueError("Local walker pair sampling requires a replicated Hamiltonian (model size 1).")
+        raise ValueError(
+            "Local walker pair sampling requires a replicated Hamiltonian (model size 1)."
+        )
     return mesh
 
 
 def local_common_and_head(
-    mesh, walkers, ham_data, meas_ctx, trial_data, *, common_fn, moments_fn, n_chunks,
+    mesh,
+    walkers,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    common_fn,
+    moments_fn,
+    n_chunks,
 ):
     """Keep walker contractions local, passing all array inputs into the map.
 
     Explicit arguments avoid capturing Auto-mesh arrays in the manual data
     map, including in nested walker, Cholesky, and mode chunk loops.
     """
+
     def evaluate(w, h, c, t):
         common = wk.vmap_chunked(common_fn, n_chunks, in_axes=(0, None, None, None))(w, h, c, t)
         sampling = c.energy_sampling
         head, squared = moments_fn(
-            common, c.chol_head_indices, h, c, t,
-            n_walker_chunks=n_chunks, chol_batch_size=sampling.head_chol_batch_size,
+            common,
+            c.chol_head_indices,
+            h,
+            c,
+            t,
+            n_walker_chunks=n_chunks,
+            chol_batch_size=sampling.head_chol_batch_size,
             compute_squared_norm=sampling.walker_guide_policy == "head_rms",
         )
         return common, head, squared
 
     return jax.shard_map(
-        evaluate, mesh=mesh, axis_names={"data"},
-        in_specs=(P("data"), P(), P(), P()), out_specs=(P("data"), P("data"), P("data")),
+        evaluate,
+        mesh=mesh,
+        axis_names={"data"},
+        in_specs=(P("data"), P(), P(), P()),
+        out_specs=(P("data"), P("data"), P("data")),
     )(walkers, ham_data, meas_ctx, trial_data)
 
 
 def local_pair_tail(
-    mesh, common, accepted_weights, walker_probabilities, rng_key,
-    ham_data, meas_ctx, trial_data, *, pair_fn, n_chunks,
+    mesh,
+    common,
+    accepted_weights,
+    walker_probabilities,
+    rng_key,
+    ham_data,
+    meas_ctx,
+    trial_data,
+    *,
+    pair_fn,
+    n_chunks,
 ):
     """Sum unbiased stratum estimates, communicating only energy/noise scalars.
 
@@ -356,8 +475,15 @@ def local_pair_tail(
             iw = _sample_indices(key_walker, proposal, capacity)
             ig = _sample_indices(key_chol, c.chol_tail_prob, capacity)
             walker_batch = math.ceil(pi.shape[0] / n_chunks)
-            terms = pair_fn(common, iw, c.chol_tail_indices[ig], h, c, t,
-                            n_chunks=math.ceil(capacity / walker_batch))
+            terms = pair_fn(
+                common,
+                iw,
+                c.chol_tail_indices[ig],
+                h,
+                c,
+                t,
+                n_chunks=math.ceil(capacity / walker_batch),
+            )
             values = pi[iw] * jnp.real(terms) / (proposal[iw] * c.chol_tail_prob[ig])
             indices = jnp.arange(capacity)
             valid = indices < count
@@ -366,19 +492,35 @@ def local_pair_tail(
             if sampling.track_half_sample_diagnostic:
                 first = count // 2
                 second = count - first
-                mean_first = jnp.sum(jnp.where(indices < first, values, 0.0), dtype=jnp.float64) / first
-                mean_second = jnp.sum(jnp.where(valid & (indices >= first), values, 0.0), dtype=jnp.float64) / second
-                noise = jnp.sqrt(first.astype(jnp.float64) * second) / count * (mean_first - mean_second)
+                mean_first = (
+                    jnp.sum(jnp.where(indices < first, values, 0.0), dtype=jnp.float64) / first
+                )
+                mean_second = (
+                    jnp.sum(jnp.where(valid & (indices >= first), values, 0.0), dtype=jnp.float64)
+                    / second
+                )
+                noise = (
+                    jnp.sqrt(first.astype(jnp.float64) * second)
+                    / count
+                    * (mean_first - mean_second)
+                )
             return jnp.stack((estimate, noise))
 
         # No accepted weight means no tail contribution. In particular, do not
         # evaluate singular/guarded walkers and subsequently multiply NaN by 0.
-        result = lax.cond(jnp.sum(pi, dtype=jnp.float64) > 0.0, evaluate,
-                          lambda _: jnp.zeros_like(pi, shape=(2,), dtype=jnp.float64), operand=None)
+        result = lax.cond(
+            jnp.sum(pi, dtype=jnp.float64) > 0.0,
+            evaluate,
+            lambda _: jnp.zeros_like(pi, shape=(2,), dtype=jnp.float64),
+            operand=None,
+        )
         return lax.psum(result, "data")
 
     result = jax.shard_map(
-        local, mesh=mesh, axis_names={"data"},
-        in_specs=(P("data"), P("data"), P("data"), P(), P(), P(), P()), out_specs=P(),
+        local,
+        mesh=mesh,
+        axis_names={"data"},
+        in_specs=(P("data"), P("data"), P("data"), P(), P(), P(), P()),
+        out_specs=P(),
     )(common, accepted_weights, walker_probabilities, rng_key, ham_data, meas_ctx, trial_data)
     return result[0], result[1]

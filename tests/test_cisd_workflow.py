@@ -20,8 +20,9 @@ from trot.cisd_workflow import (
     prepare_cc_modes,
     prepare_cisd_modes,
 )
-from trot.meas.cisd_modes import get_cisd_mode_meas_cfg
-from trot.meas.ucisd_modes import get_ucisd_mode_meas_cfg
+from trot.driver import MixedEstimatorQmcResult
+from trot.meas.cisd_modes import CisdModeMeasCtx, get_cisd_mode_meas_cfg
+from trot.meas.ucisd_modes import UcisdModeMeasCtx, get_ucisd_mode_meas_cfg
 from trot.setup import make_estimator, make_guide, setup
 from trot.staging import HamInput, StagedInputs, TrialInput, dump, load, stage
 from trot.trial.cisd import CisdKTrial, CisdTrial
@@ -178,11 +179,24 @@ def test_prepare_ucisd_modes_preserves_raw_and_round_trips_derived(tmp_path, mon
 def test_trial_and_measurement_import_aliases():
     from importlib import import_module
 
-    from trot.meas import ptuccsd, ptuccsd_thouless, ucisd_k_modes, ucisd_modes
-    from trot.meas.pt2uccsd import make_pt2uccsd_estimator_ops
-    from trot.trial import ptuccsd as pt_trial, ptuccsd_thouless as old_pt_trial
-    from trot.trial import ucisd_k_modes as old_ci_trial, ucisd_modes as ci_trial
-    from trot.trial.pt2ccsd import Pt2ccsdTrial
+    from trot.meas import (
+        ptuccsd,
+        ptuccsd_thouless,  # pyright: ignore[reportAttributeAccessIssue]
+        ucisd_k_modes,  # pyright: ignore[reportAttributeAccessIssue]
+        ucisd_modes,
+    )
+    from trot.meas.pt2uccsd import (  # pyright: ignore[reportMissingImports]
+        make_pt2uccsd_estimator_ops,
+    )
+    from trot.trial import (
+        ptuccsd as pt_trial,
+        ptuccsd_thouless as old_pt_trial,  # pyright: ignore[reportAttributeAccessIssue]
+    )
+    from trot.trial import (
+        ucisd_k_modes as old_ci_trial,  # pyright: ignore[reportAttributeAccessIssue]
+        ucisd_modes as ci_trial,
+    )
+    from trot.trial.pt2ccsd import Pt2ccsdTrial  # pyright: ignore[reportMissingImports]
     from trot.trial.ptccsd import PtccsdTrial
 
     renames = (
@@ -202,14 +216,20 @@ def test_trial_and_measurement_import_aliases():
         old_meas = import_module(f"trot.meas.{name}_k")
         assert old_trial.overlap_r is trial.k_overlap_r
         assert old_meas.build_meas_ctx is meas.build_k_meas_ctx
-        assert getattr(old_trial, f"make_{name}_k_trial_data") is getattr(trial, f"make_{name}_k_trial_data")
-        assert getattr(old_meas, f"make_{name}_k_meas_ops") is getattr(meas, f"make_{name}_k_meas_ops")
+        assert getattr(old_trial, f"make_{name}_k_trial_data") is getattr(
+            trial, f"make_{name}_k_trial_data"
+        )
+        assert getattr(old_meas, f"make_{name}_k_meas_ops") is getattr(
+            meas, f"make_{name}_k_meas_ops"
+        )
     assert Pt2ccsdTrial is PtccsdTrial
     assert make_pt2uccsd_estimator_ops is ptuccsd.make_ptuccsd_estimator_ops
     assert old_ci_trial.UcisdKModeTrial is ci_trial.UcisdModeTrial
     assert ucisd_k_modes.make_ucisd_k_mode_meas_ops is ucisd_modes.make_ucisd_mode_meas_ops
     assert old_pt_trial.make_ptuccsd_thouless_trial_data is pt_trial.make_ptuccsd_trial_data
-    assert ptuccsd_thouless.make_ptuccsd_thouless_estimator_ops is ptuccsd.make_ptuccsd_estimator_ops
+    assert (
+        ptuccsd_thouless.make_ptuccsd_thouless_estimator_ops is ptuccsd.make_ptuccsd_estimator_ops
+    )
 
 
 def test_multiple_mode_selections_coexist_in_one_stage_cache(tmp_path):
@@ -228,9 +248,10 @@ def test_multiple_mode_selections_coexist_in_one_stage_cache(tmp_path):
     assert loose_modes.cache_key != tight_modes.cache_key
     with h5py.File(path, "r") as handle:
         derived = handle["trial/derived"]
+        assert isinstance(derived, h5py.Group)
         assert loose_modes.cache_key in derived
         assert tight_modes.cache_key in derived
-        assert "ci2" in handle["trial/data"]
+        assert "trial/data/ci2" in handle
 
 
 def test_setup_full_rank_cisd_modes_matches_dense_overlap():
@@ -302,6 +323,7 @@ def test_setup_pair_sampled_cisd_workflow(
     assert job.staged.meta["cisd_workflow"]["pair_sampling"] is not None
     state, meas_ctx, prop_ctx = job._prepare_runtime()
     assert state.walkers.shape[0] == job.params.n_walkers
+    assert isinstance(meas_ctx, (CisdModeMeasCtx, UcisdModeMeasCtx))
     assert meas_ctx.energy_sampling is not None
     assert prop_ctx is not None
 
@@ -367,10 +389,13 @@ def test_save_staged_preserves_raw_and_cached_modes(tmp_path):
     af.save_staged(destination)
 
     assert "ci2" in load(destination).trial.data
-    assert "ci2" not in load(
-        destination,
-        derived_trial_key=prepared.cache_key,
-    ).trial.data
+    assert (
+        "ci2"
+        not in load(
+            destination,
+            derived_trial_key=prepared.cache_key,
+        ).trial.data
+    )
 
 
 def test_cisd_workflow_rejects_non_cisd_trial():
@@ -464,6 +489,7 @@ def test_guide_and_estimator_public_entry_points(tmp_path):
     c1, c2 = (staged.trial.data[k] for k in ("ci1", "ci2"))
     np.testing.assert_allclose(job.estimator.data.t2, c2 - np.einsum("ia,jb->iajb", c1, c1))
     energy, _ = af.kernel(sample_dir=tmp_path / "pt", observable_names=("rdm1",))
+    assert isinstance(af.qmc_result, MixedEstimatorQmcResult)
     assert af.qmc_result.block_observables["rdm1"].shape[0] == params.n_blocks
     assert energy == af.qmc_result.estimator_mean_energy
     assert af.qmc_result.estimator_block_components.shape == (params.n_blocks, 3)
@@ -475,6 +501,7 @@ def test_guide_and_estimator_public_entry_points(tmp_path):
     stopping_params = replace(params, n_blocks=40, error_method="blocking")
     mixed = setup(staged, guide=hf, estimator=cisd, mixed_precision=False, params=stopping_params)
     result = mixed.kernel(target_error=100.0, sample_dir=tmp_path / "mixed")
+    assert isinstance(result, MixedEstimatorQmcResult)
     assert 0 < result.estimator_analysis["n_raw_blocks"] < stopping_params.n_blocks
     with np.load(next((tmp_path / "mixed").glob("*.npz"))) as samples:
         assert samples["sampling_complete"]
@@ -510,9 +537,12 @@ def test_compression_selects_and_persists_pair_sampled_cc_roles(staged_factory, 
     assert job.meas_ops.retune_block_energy is None and job.estimator.ops.retune_block_components
     assert job.estimator.ops.use_for_population_control
     assert make_guide(path).meas_ops.block_energy and make_estimator(path).ops.block_components
-    assert {m.metadata["discarded_norm_target"] for m in af.staged.prepared_modes.values()} == {0.01}
+    assert {m.metadata["discarded_norm_target"] for m in af.staged.prepared_modes.values()} == {
+        0.01
+    }
 
     af.kernel(sample_dir=tmp_path / "samples")
+    assert isinstance(af.qmc_result, MixedEstimatorQmcResult)
     diagnostics = af.qmc_result.guide_block_diagnostics
     assert f"guide_{d_energy_sampling_noise}" not in diagnostics
     assert af.qmc_result.guide_energy_label == "Shift"
@@ -526,7 +556,9 @@ def test_compression_selects_and_persists_pair_sampled_cc_roles(staged_factory, 
     if source.trial.kind == "cisd":
         af.kernel(sample_dir=tmp_path / "paired")
         assert af.qmc_result.guide_energy_label == "Guide"
-        assert np.any(af.qmc_result.guide_block_diagnostics[f"guide_{d_energy_sampling_noise}"] != 0)
+        assert np.any(
+            af.qmc_result.guide_block_diagnostics[f"guide_{d_energy_sampling_noise}"] != 0
+        )
 
     af.pair_sampling = False
     det = af.build_job()
@@ -545,10 +577,11 @@ def test_compression_selects_and_persists_pair_sampled_cc_roles(staged_factory, 
 
 def test_restricted_cisd_measurement_override_selects_requested_representation():
     from trot.meas.cisd import make_cisd_meas_ops
-    from trot.meas.cisd_k import make_cisd_k_meas_ops
+    from trot.meas.cisd import make_cisd_k_meas_ops
 
     source = _staged_cisd()
     sys = make_guide(source).system
+    assert sys is not None
     assert isinstance(setup(source, meas_ops=make_cisd_k_meas_ops(sys)).trial_data, CisdKTrial)
     assert isinstance(setup(source, meas_ops=make_cisd_meas_ops(sys)).trial_data, CisdTrial)
 
@@ -556,13 +589,15 @@ def test_restricted_cisd_measurement_override_selects_requested_representation()
 def test_dense_ucisd_guide_with_low_memory_override():
     from trot.core.ops import k_energy, k_force_bias
     from trot.meas.ucisd import make_ucisd_meas_ops
-    from trot.meas.ucisd_k import make_ucisd_k_meas_ops
+    from trot.meas.ucisd import make_ucisd_k_meas_ops
     from trot.trial.ucisd import UcisdTrial
 
     source = _staged_ucisd()
     guide = make_guide(source)
-    ops = make_ucisd_meas_ops(guide.system, memory_mode="low", chol_batch_size=2,
-                              mixed_precision=False, testing=True)
+    assert guide.system is not None
+    ops = make_ucisd_meas_ops(
+        guide.system, memory_mode="low", chol_batch_size=2, mixed_precision=False, testing=True
+    )
     # A partial override may use the raw trial; existing scripts can also apply
     # the same measurement factory to the default K trial after setup.
     job = setup(source, meas_ops=ops)
@@ -573,8 +608,11 @@ def test_dense_ucisd_guide_with_low_memory_override():
     ctx = ops.build_meas_ctx(job.ham_data, guide.data)
     for name in (k_energy, k_force_bias):
         fn = jax.jit(ops.require_kernel(name))
-        np.testing.assert_allclose(fn(walker, job.ham_data, ctx, guide.data),
-                                   fn(walker, job.ham_data, ctx, job.trial_data), atol=1e-9)
+        np.testing.assert_allclose(
+            fn(walker, job.ham_data, ctx, guide.data),
+            fn(walker, job.ham_data, ctx, job.trial_data),
+            atol=1e-9,
+        )
     for kind in ("unrestricted", "generalized"):
         assert isinstance(make_guide(source, walker_kind=kind).data, UcisdTrial)
     complex_data = dict(source.trial.data)

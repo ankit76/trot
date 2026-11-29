@@ -83,7 +83,8 @@ def test_selection_is_independent_of_length_and_final_error(tuner, absolute_targ
         assert selected.sampling.pair_sample_size == (256 if absolute_target is None else 64)
         assert selected.target_tail_std_source == (
             "0.350 x exact calibration-population standard deviation"
-            if absolute_target is None else "absolute override"
+            if absolute_target is None
+            else "absolute override"
         )
 
 
@@ -148,10 +149,13 @@ def test_retune_uses_existing_exact_snapshots(tuner, monkeypatch, noise_scale, p
     kwargs = {}
     equilibration = noise_scale * jnp.arange(6)
     if tuner.is_pt:
+
         def overlap(walker, trial):
             return jnp.asarray(1.0)
 
-        reference_name = "det_overlap_thouless_r" if tuner.kind == "ptccsd" else "reference_overlap_r"
+        reference_name = (
+            "det_overlap_thouless_r" if tuner.kind == "ptccsd" else "reference_overlap_r"
+        )
         monkeypatch.setattr(tuner.module, reference_name, overlap)
         kwargs.update(
             guide_data=None,
@@ -162,8 +166,13 @@ def test_retune_uses_existing_exact_snapshots(tuner, monkeypatch, noise_scale, p
 
     def retune():
         return tuner.retune(
-            state, equilibration, jnp.ones(6), SimpleNamespace(n_blocks=300_000),
-            None, ctx, None,
+            state,
+            equilibration,
+            jnp.ones(6),
+            SimpleNamespace(n_blocks=300_000),
+            None,
+            ctx,
+            None,
             advance_blocks=advance,
             tuning_cfg=tuner.config(
                 tuning_population_count=population_count,
@@ -189,5 +198,6 @@ def test_retune_uses_existing_exact_snapshots(tuner, monkeypatch, noise_scale, p
     np.testing.assert_allclose(selections[0].target_tail_std_ha, 0.35 * expected_std)
     assert selections[0].target_tail_std_source == (
         "0.350 x exact calibration-population standard deviation"
-        if population_count > 1 else "0.350 x independent population standard deviation fallback"
+        if population_count > 1
+        else "0.350 x independent population standard deviation fallback"
     )

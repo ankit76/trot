@@ -50,9 +50,14 @@ from .cisd_modes import (
     select_cisd_mode_pair_sampling,
 )
 from .pair_sampling import (
-    InitialSampling, sampling_for_hamiltonian,
-    ModelPairSamplingData, local_cholesky_head, local_cholesky_tail,
-    local_common_and_head, local_pair_mesh, local_pair_tail,
+    InitialSampling,
+    sampling_for_hamiltonian,
+    ModelPairSamplingData,
+    local_cholesky_head,
+    local_cholesky_tail,
+    local_common_and_head,
+    local_pair_mesh,
+    local_pair_tail,
 )
 
 _UCISD_MODE_MEAS_CFG_ATTR = "_ucisd_mode_meas_cfg"
@@ -658,7 +663,9 @@ def configure_ucisd_mode_pair_sampling(
 ) -> UcisdModeMeasCtx:
     """Attach a prefix or guide-ranked head and normalized tail guide."""
     if meas_ctx.model_sampling is not None:
-        raise ValueError("Rebuild the Cholesky layout and contexts before changing the frozen guide.")
+        raise ValueError(
+            "Rebuild the Cholesky layout and contexts before changing the frozen guide."
+        )
     scores = jnp.asarray(guide_scores, dtype=jnp.float64)
     n_chol = int(meas_ctx.base.chol_b.shape[0])
     if scores.shape != (n_chol,):
@@ -694,16 +701,32 @@ def configure_ucisd_mode_pair_sampling(
 
 def _local_cholesky_context_specs(ctx):
     specs = jax.tree.map(lambda _: P(), ctx)
-    base = replace(specs.base, **{name: P("model") for name in (
-        "chol_b", "rot_chol_a", "rot_chol_b", "rot_chol_flat_a", "rot_chol_flat_b",
-        "lci1_a", "lci1_b",
-    )})
+    base = replace(
+        specs.base,
+        **{
+            name: P("model")
+            for name in (
+                "chol_b",
+                "rot_chol_a",
+                "rot_chol_b",
+                "rot_chol_flat_a",
+                "rot_chol_flat_b",
+                "lci1_a",
+                "lci1_b",
+            )
+        },
+    )
     return replace(specs, base=base)
 
 
 def _local_cholesky_head_terms(common, indices, h, ctx, trial, *, n_chunks):
     return _ucisd_mode_chol_terms_for_walkers(
-        common, h, ctx, trial, chol_indices=indices, n_chunks=n_chunks,
+        common,
+        h,
+        ctx,
+        trial,
+        chol_indices=indices,
+        n_chunks=n_chunks,
     )
 
 
@@ -726,13 +749,20 @@ def pair_sampled_block_energy(
         raise ValueError("pair_sampled_block_energy requires an energy sampling config.")
 
     if meas_ctx.model_sampling is not None and sampling.sample_local_walkers:
-        raise ValueError("A Cholesky layout already handles local walkers; leave sample_local_walkers=False.")
+        raise ValueError(
+            "A Cholesky layout already handles local walkers; leave sample_local_walkers=False."
+        )
     local_mesh = local_pair_mesh(walkers, sampling.sample_local_walkers)
     if local_mesh is not None:
         common, local_head, local_squared = local_common_and_head(
-            local_mesh, walkers, ham_data, meas_ctx, trial_data,
+            local_mesh,
+            walkers,
+            ham_data,
+            meas_ctx,
+            trial_data,
             common_fn=lambda w, h, c, t: _ucisd_k_energy_common(w, h, c, t, _k_mode_apply_realimag),
-            moments_fn=_ucisd_mode_chol_index_moments_for_walkers, n_chunks=n_chunks,
+            moments_fn=_ucisd_mode_chol_index_moments_for_walkers,
+            n_chunks=n_chunks,
         )
     else:
         common = wk.vmap_chunked(
@@ -753,8 +783,13 @@ def pair_sampled_block_energy(
 
     if meas_ctx.model_sampling is not None:
         head_sum, head_squared_norm = local_cholesky_head(
-            common, ham_data, meas_ctx, trial_data, terms_fn=_local_cholesky_head_terms,
-            context_specs_fn=_local_cholesky_context_specs, n_chunks=n_chunks,
+            common,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            terms_fn=_local_cholesky_head_terms,
+            context_specs_fn=_local_cholesky_context_specs,
+            n_chunks=n_chunks,
         )
         head_energy = jnp.real(common.base + head_sum)
     elif local_mesh is not None:
@@ -868,20 +903,37 @@ def pair_sampled_block_energy(
 
     if meas_ctx.model_sampling is not None:
         tail_estimate, sampling_noise = local_cholesky_tail(
-            common, accepted_weights, walker_probabilities, rng_key,
-            ham_data, meas_ctx, trial_data, pair_fn=_ucisd_mode_chol_pair_terms,
-            context_specs_fn=_local_cholesky_context_specs, n_chunks=n_chunks,
+            common,
+            accepted_weights,
+            walker_probabilities,
+            rng_key,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            pair_fn=_ucisd_mode_chol_pair_terms,
+            context_specs_fn=_local_cholesky_context_specs,
+            n_chunks=n_chunks,
         )
     elif local_mesh is not None:
         tail_estimate, sampling_noise = local_pair_tail(
-            local_mesh, common, accepted_weights, walker_probabilities, rng_key,
-            ham_data, meas_ctx, trial_data, pair_fn=_ucisd_mode_chol_pair_terms, n_chunks=n_chunks,
+            local_mesh,
+            common,
+            accepted_weights,
+            walker_probabilities,
+            rng_key,
+            ham_data,
+            meas_ctx,
+            trial_data,
+            pair_fn=_ucisd_mode_chol_pair_terms,
+            n_chunks=n_chunks,
         )
     if meas_ctx.model_sampling is not None or local_mesh is not None:
         if sampling.track_half_sample_diagnostic:
             diagnostics[d_energy_sampling_noise] = sampling_noise
         energy = block_head + tail_estimate
-        return BlockEnergyEstimate(energy=energy, diagnostics=diagnostics) if diagnostics else energy
+        return (
+            BlockEnergyEstimate(energy=energy, diagnostics=diagnostics) if diagnostics else energy
+        )
 
     key_walker, key_chol = jax.random.split(rng_key)
     sample_walker = jax.random.choice(
@@ -1152,7 +1204,9 @@ def retune_ucisd_mode_pair_sampling(
 ) -> BlockEnergyRetuneResult:
     """Tune and install the production UCISD pair estimator after equilibration."""
     if meas_ctx.model_sampling is not None:
-        raise ValueError("Local Cholesky sampling requires frozen settings (no automatic retuning).")
+        raise ValueError(
+            "Local Cholesky sampling requires frozen settings (no automatic retuning)."
+        )
     if meas_ctx.energy_sampling is not None and meas_ctx.energy_sampling.sample_local_walkers:
         raise ValueError("Local walker sampling currently requires frozen settings (no retuning).")
     del equilibration_energies, equilibration_weights
@@ -1293,7 +1347,9 @@ def make_ucisd_mode_meas_ops(
     if n_mode_chunks <= 0:
         raise ValueError("n_mode_chunks must be positive.")
     if energy_tuning is not None and getattr(energy_sampling, "sample_local_walkers", False):
-        raise ValueError("Local walker sampling currently requires frozen settings (energy_tuning=None).")
+        raise ValueError(
+            "Local walker sampling currently requires frozen settings (energy_tuning=None)."
+        )
     if energy_tuning is not None and energy_sampling is None:
         raise ValueError("energy_tuning requires an equilibration energy_sampling config.")
     cfg = UcisdMeasCfg(

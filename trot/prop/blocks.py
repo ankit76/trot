@@ -564,8 +564,7 @@ def block_mixed_estimator(
         guide_energy_samples = jnp.real(guide_energy_samples)
         invalid_guide = ~jnp.isfinite(guide_energy_samples)
         guide_energy_samples = jnp.where(
-            invalid_guide
-            | (jnp.abs(guide_energy_samples - energy_reference) > threshold),
+            invalid_guide | (jnp.abs(guide_energy_samples - energy_reference) > threshold),
             energy_reference,
             guide_energy_samples,
         )
@@ -584,9 +583,7 @@ def block_mixed_estimator(
             key_next, key_energy, key_sr = jax.random.split(state.rng_key, 3)
             key_estimator = None
         else:
-            key_next, key_energy, key_estimator, key_sr = jax.random.split(
-                state.rng_key, 4
-            )
+            key_next, key_energy, key_estimator, key_sr = jax.random.split(state.rng_key, 4)
         guide_weights = state.weights
         guide_weight = jnp.sum(guide_weights)
         estimate = guide_meas_ops.block_energy(
@@ -660,9 +657,7 @@ def block_mixed_estimator(
             estimator_data,
         )
         if not isinstance(estimate, BlockComponentEstimate):
-            raise TypeError(
-                "Estimator block_components must return a BlockComponentEstimate."
-            )
+            raise TypeError("Estimator block_components must return a BlockComponentEstimate.")
         if estimate.numerator.shape != (len(estimator_ops.component_names),):
             raise ValueError(
                 "Estimator block-component numerator must have shape "
@@ -683,16 +678,12 @@ def block_mixed_estimator(
     )
 
     if use_estimator_energy:
-        guide_energy = jnp.real(
-            estimator_ops.combine_energy(ham_data.h0, estimator_components)
-        )
+        guide_energy = jnp.real(estimator_ops.combine_energy(ham_data.h0, estimator_components))
         invalid_energy = (~jnp.isfinite(guide_energy)) | (
             jnp.abs(guide_energy - energy_reference) > threshold
         )
         guide_energy = jnp.where(
-            (guide_weight == 0.0)
-            | (estimator_weight == 0.0)
-            | invalid_energy,
+            (guide_weight == 0.0) | (estimator_weight == 0.0) | invalid_energy,
             energy_reference,
             guide_energy,
         )

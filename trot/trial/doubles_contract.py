@@ -1,4 +1,5 @@
 """Doubles applications without promoting a real four-index tensor to complex."""
+
 import math
 
 import jax.numpy as jnp
@@ -11,6 +12,7 @@ _DOUBLES_PAIR_BATCH_SIZE = 1024
 
 def apply_pair_kernel(kernel, vectors):
     """Apply real K to the final pair index, using K's precision for each product."""
+
     def apply(component):
         return jnp.einsum("pq,...q->...p", kernel, component.astype(kernel.dtype))
 
@@ -44,8 +46,9 @@ def apply_doubles(tensor, vectors, *, transpose=False, dtype=None, low_memory=Fa
         block = block.astype(dtype)
         if transpose:
             block = block.T
-        if (jnp.issubdtype(block.dtype, jnp.floating)
-                and jnp.issubdtype(rows.dtype, jnp.complexfloating)):
+        if jnp.issubdtype(block.dtype, jnp.floating) and jnp.issubdtype(
+            rows.dtype, jnp.complexfloating
+        ):
             real = (rows.real @ block).astype(result_dtype)
             imag = (rows.imag @ block).astype(result_dtype)
             return real + jnp.asarray(1j, dtype=result_dtype) * imag
@@ -58,13 +61,16 @@ def apply_doubles(tensor, vectors, *, transpose=False, dtype=None, low_memory=Fa
         # Slice before casting: casting the original tensor at the call site
         # leaves a whole-tensor FP32 allocation live across the Cholesky loop.
         nfull, remainder = divmod(contracted_size, batch_size)
+
         def accumulate(index, total):
             start = index * batch_size
             block = lax.dynamic_slice_in_dim(matrix, start, batch_size, axis=axis)
             row_block = lax.dynamic_slice_in_dim(rows, start, batch_size, axis=1)
             return total + contract(row_block, block)
-        result = lax.fori_loop(0, nfull, accumulate,
-                              jnp.zeros((rows.shape[0], output_size), dtype=result_dtype))
+
+        result = lax.fori_loop(
+            0, nfull, accumulate, jnp.zeros((rows.shape[0], output_size), dtype=result_dtype)
+        )
         if remainder:
             start = nfull * batch_size
             block = lax.slice_in_dim(matrix, start, contracted_size, axis=axis)

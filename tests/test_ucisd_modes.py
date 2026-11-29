@@ -11,11 +11,11 @@ from trot import driver, testing
 from trot.core.ops import BlockEnergyEstimate, d_energy_sampling_noise, k_energy, k_force_bias
 from trot.core.system import System
 from trot.meas.ucisd import UcisdMeasCfg
-from trot.meas.ucisd_k import (
+from trot.meas.ucisd import (
     _ucisd_k_energy_common,
-    build_meas_ctx as build_k_meas_ctx,
-    energy_kernel_rw_rh as k_energy_kernel,
-    force_bias_kernel_rw_rh as k_force_bias_kernel,
+    build_k_meas_ctx,
+    k_energy_rw_rh as k_energy_kernel,
+    k_force_bias_rw_rh as k_force_bias_kernel,
 )
 from trot.meas.ucisd_modes import (
     UcisdModePairSamplingCfg,
@@ -39,7 +39,7 @@ from trot.meas.ucisd_modes import (
 from trot.prop.afqmc import make_prop_ops
 from trot.prop.blocks import block
 from trot.prop.types import PropState, QmcParams
-from trot.trial.ucisd_k import UcisdKTrial, overlap_r as k_overlap_r
+from trot.trial.ucisd import UcisdKTrial, k_overlap_r
 from trot.trial import ucisd_modes as ucisd_modes_module
 from trot.trial.ucisd_modes import (
     UcisdModeTrial,

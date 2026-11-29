@@ -13,11 +13,11 @@ from .typing import ham_data, trial_data
 
 
 class OverlapFn(Protocol):
-    def __call__(self, walker: Any, trial_data: Any) -> jax.Array: ...
+    def __call__(self, walker: Any, trial_data: Any, /) -> jax.Array: ...
 
 
 class Rdm1Fn(Protocol):
-    def __call__(self, trial_data: Any) -> jax.Array: ...
+    def __call__(self, trial_data: Any, /) -> jax.Array: ...
 
 
 class GreensFn(Protocol):
@@ -110,7 +110,9 @@ class MeasKernel(Protocol):
     Measurement kernel protocol.
     """
 
-    def __call__(self, walker: Any, ham_data: Any, meas_ctx: Any, trial_data: Any) -> jax.Array: ...
+    def __call__(
+        self, walker: Any, ham_data: Any, meas_ctx: Any, trial_data: Any, /
+    ) -> jax.Array: ...
 
 
 class CombineEnergyComponentsFn(Protocol):
@@ -121,7 +123,7 @@ class CombineEnergyComponentsFn(Protocol):
     of leave-one-out estimates.
     """
 
-    def __call__(self, h0: Any, components: Any) -> Any: ...
+    def __call__(self, h0: Any, components: Any, /) -> Any: ...
 
 
 class BlockEnergyFn(Protocol):
@@ -145,6 +147,7 @@ class BlockEnergyFn(Protocol):
         trial_data: Any,
         e_ref: jax.Array,
         energy_clip_threshold: jax.Array,
+        /,
     ) -> jax.Array | BlockEnergyEstimate: ...
 
 
@@ -179,6 +182,7 @@ class BlockComponentsFn(Protocol):
         ham_data: Any,
         estimator_ctx: Any,
         trial_data: Any,
+        /,
     ) -> BlockComponentEstimate: ...
 
 
@@ -188,6 +192,7 @@ class BlockComponentsAdvanceFn(Protocol):
     def __call__(
         self,
         state: Any,
+        /,
         *,
         n_blocks: int,
     ) -> tuple[Any, Mapping[str, jax.Array], Any]: ...
@@ -214,6 +219,7 @@ class BlockComponentsRetuneFn(Protocol):
         ham_data: Any,
         estimator_ctx: Any,
         trial_data: Any,
+        /,
         *,
         guide_data: Any,
         guide_meas_ops: Any,
@@ -238,6 +244,7 @@ class BlockEnergyAdvanceFn(Protocol):
     def __call__(
         self,
         state: Any,
+        /,
         *,
         n_blocks: int,
     ) -> tuple[Any, Mapping[str, jax.Array], Any]: ...
@@ -255,6 +262,7 @@ class BlockEnergyRetuneFn(Protocol):
         ham_data: Any,
         meas_ctx: Any,
         trial_data: Any,
+        /,
         *,
         advance_blocks: BlockEnergyAdvanceFn,
         target_error: float | None = None,
@@ -347,9 +355,7 @@ class EstimatorOps:
     components: MeasKernel
     combine_energy: CombineEnergyComponentsFn
     component_names: tuple[str, ...]
-    build_estimator_ctx: Callable[[ham_data, trial_data], Any] = (
-        lambda ham_data, trial_data: None
-    )
+    build_estimator_ctx: Callable[[ham_data, trial_data], Any] = lambda ham_data, trial_data: None
     # Optional population-level component estimator. The caller supplies the
     # exact complex guide-to-reference reweighting coefficients after overlap
     # validation. The hook returns their exact valid sum and an unnormalized
@@ -368,7 +374,9 @@ class EstimatorOps:
 
     # Optional host-side builder that can reuse compatible guide intermediates.
     # The ordinary two-argument builder remains available for standalone use.
-    build_estimator_ctx_from_guide: Callable[[ham_data, trial_data, trial_data, Any], Any] | None = None
+    build_estimator_ctx_from_guide: (
+        Callable[[ham_data, trial_data, trial_data, Any], Any] | None
+    ) = None
 
     # Optional deterministic, bounded-workspace kernel for block-zero reporting.
     initial_components: MeasKernel | None = None

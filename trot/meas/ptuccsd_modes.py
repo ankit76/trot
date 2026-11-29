@@ -188,8 +188,11 @@ def build_ptuccsd_mode_meas_ctx(
     # Context construction accesses only the two Thouless references and the
     # beta orbital rotation, which the dense and mode trials share exactly.
     base = build_meas_ctx(
-        ham_data, cast(PtuccsdTrial, trial_data), cfg,
-        guide_data=guide_data, guide_ctx=guide_ctx,
+        ham_data,
+        cast(PtuccsdTrial, trial_data),
+        cfg,
+        guide_data=guide_data,
+        guide_ctx=guide_ctx,
     )
     n_chol = int(ham_data.chol.shape[0])
     if component_sampling is not None and component_sampling.chol_head_size > n_chol:
@@ -247,17 +250,17 @@ def _mode_apply_realimag(
     vector_b_r = jnp.real(matrix_b).reshape(-1).astype(cfg.mixed_real_dtype)
     projection_a_r = jnp.einsum("rp,p->r", modes_a, vector_a_r, optimize="optimal")
     projection_b_r = jnp.einsum("rp,p->r", modes_b, vector_b_r, optimize="optimal")
-    projection_r = (
-        projection_a_r.astype(jnp.float64) + projection_b_r.astype(jnp.float64)
-    ).astype(cfg.mixed_real_dtype)
+    projection_r = (projection_a_r.astype(jnp.float64) + projection_b_r.astype(jnp.float64)).astype(
+        cfg.mixed_real_dtype
+    )
 
     vector_a_i = jnp.imag(matrix_a).reshape(-1).astype(cfg.mixed_real_dtype)
     vector_b_i = jnp.imag(matrix_b).reshape(-1).astype(cfg.mixed_real_dtype)
     projection_a_i = jnp.einsum("rp,p->r", modes_a, vector_a_i, optimize="optimal")
     projection_b_i = jnp.einsum("rp,p->r", modes_b, vector_b_i, optimize="optimal")
-    projection_i = (
-        projection_a_i.astype(jnp.float64) + projection_b_i.astype(jnp.float64)
-    ).astype(cfg.mixed_real_dtype)
+    projection_i = (projection_a_i.astype(jnp.float64) + projection_b_i.astype(jnp.float64)).astype(
+        cfg.mixed_real_dtype
+    )
 
     applied_r = jnp.einsum("r,rp->p", values * projection_r, modes, optimize="optimal")
     applied_i = jnp.einsum("r,rp->p", values * projection_i, modes, optimize="optimal")
@@ -311,20 +314,12 @@ def _mode_quadratic_batched_realimag(
         modes_i = modes_i.astype(cfg.mixed_real_dtype_testing)
         modes_a_i = modes_i[:, :da]
         modes_b_i = modes_i[:, da:]
-        projection_a_r = jnp.einsum(
-            "sp,rp->sr", vectors_a_r, modes_a_i, optimize="optimal"
-        )
-        projection_b_r = jnp.einsum(
-            "sp,rp->sr", vectors_b_r, modes_b_i, optimize="optimal"
-        )
+        projection_a_r = jnp.einsum("sp,rp->sr", vectors_a_r, modes_a_i, optimize="optimal")
+        projection_b_r = jnp.einsum("sp,rp->sr", vectors_b_r, modes_b_i, optimize="optimal")
         values_t = values_i.astype(jnp.float64)[None, :]
         if result_dtype == jnp.complex128:
-            projection_a_i = jnp.einsum(
-                "sp,rp->sr", vectors_a_i, modes_a_i, optimize="optimal"
-            )
-            projection_b_i = jnp.einsum(
-                "sp,rp->sr", vectors_b_i, modes_b_i, optimize="optimal"
-            )
+            projection_a_i = jnp.einsum("sp,rp->sr", vectors_a_i, modes_a_i, optimize="optimal")
+            projection_b_i = jnp.einsum("sp,rp->sr", vectors_b_i, modes_b_i, optimize="optimal")
             projection_a = projection_a_r.astype(jnp.complex128)
             projection_a += 1.0j * projection_a_i.astype(jnp.complex128)
             projection_b = projection_b_r.astype(jnp.complex128)
@@ -369,8 +364,8 @@ def _green_blocks(
     walker: tuple[jax.Array, jax.Array],
     trial_data: PtuccsdThoulessModeTrial,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    _, _, green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = (
-        _half_green_blocks(walker, trial_data)
+    _, _, green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = _half_green_blocks(
+        walker, trial_data
     )
     return green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b
 
@@ -514,12 +509,8 @@ def force_bias_kernel_uw_rh(
         greenp_b,
     ) = _force_bias_half_green_blocks(walker, trial_data)
 
-    f0_a = jnp.einsum(
-        "giq,iq->g", meas_ctx.rot_chol_a, half_green_a, optimize="optimal"
-    )
-    f0_b = jnp.einsum(
-        "giq,iq->g", meas_ctx.rot_chol_b, half_green_b, optimize="optimal"
-    )
+    f0_a = jnp.einsum("giq,iq->g", meas_ctx.rot_chol_a, half_green_a, optimize="optimal")
+    f0_b = jnp.einsum("giq,iq->g", meas_ctx.rot_chol_b, half_green_b, optimize="optimal")
     applied_a, applied_b = _mode_apply_realimag(
         trial_data,
         green_occ_a,
@@ -608,12 +599,8 @@ def _energy_components_uw_rh_reference(
         green_occ_b,
         cfg,
     )
-    theta2 = 0.5 * jnp.einsum(
-        "pt,pt->", green_occ_a, applied_a, optimize="optimal"
-    )
-    theta2 += 0.5 * jnp.einsum(
-        "pt,pt->", green_occ_b, applied_b, optimize="optimal"
-    )
+    theta2 = 0.5 * jnp.einsum("pt,pt->", green_occ_a, applied_a, optimize="optimal")
+    theta2 += 0.5 * jnp.einsum("pt,pt->", green_occ_b, applied_b, optimize="optimal")
     combo_a = (greenp_a @ applied_a.T) @ green_a[:noa, :]
     combo_b = (greenp_b @ applied_b.T) @ green_b[:nob, :]
     e1_2 = e1_0 * theta2
@@ -623,16 +610,11 @@ def _energy_components_uw_rh_reference(
     lg_a = jnp.einsum("giq,iq->g", rot_chol_a, half_green_a, optimize="optimal")
     lg_b = jnp.einsum("giq,iq->g", rot_chol_b, half_green_b, optimize="optimal")
     lg = lg_a + lg_b
-    lg1_a = jnp.einsum(
-        "gip,jp->gij", rot_chol_a, half_green_a, optimize="optimal"
-    )
-    lg1_b = jnp.einsum(
-        "gip,jp->gij", rot_chol_b, half_green_b, optimize="optimal"
-    )
+    lg1_a = jnp.einsum("gip,jp->gij", rot_chol_a, half_green_a, optimize="optimal")
+    lg1_b = jnp.einsum("gip,jp->gij", rot_chol_b, half_green_b, optimize="optimal")
     e2_0 = 0.5 * (lg @ lg)
     e2_0 -= 0.5 * (
-        jnp.sum(lg1_a * jnp.swapaxes(lg1_a, -1, -2))
-        + jnp.sum(lg1_b * jnp.swapaxes(lg1_b, -1, -2))
+        jnp.sum(lg1_a * jnp.swapaxes(lg1_a, -1, -2)) + jnp.sum(lg1_b * jnp.swapaxes(lg1_b, -1, -2))
     )
     electronic_0 = e1_0 + e2_0
 
@@ -719,18 +701,14 @@ def _energy_components_uw_rh_reference(
             + jnp.einsum("gpi,gpi->", gl_half_b, lcombo_b, optimize="optimal")
         )
 
-        gl_occ_a = jnp.einsum(
-            "ij,gjq->giq", reference_occ_a, gl_half_a, optimize="optimal"
+        gl_occ_a = jnp.einsum("ij,gjq->giq", reference_occ_a, gl_half_a, optimize="optimal")
+        gl_occ_b = jnp.einsum("ij,gjq->giq", reference_occ_b, gl_half_b, optimize="optimal")
+        glgp_a = jnp.einsum("gpi,it->gpt", gl_occ_a, greenp_a_mixed, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
         )
-        gl_occ_b = jnp.einsum(
-            "ij,gjq->giq", reference_occ_b, gl_half_b, optimize="optimal"
+        glgp_b = jnp.einsum("gpi,it->gpt", gl_occ_b, greenp_b_mixed, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
         )
-        glgp_a = jnp.einsum(
-            "gpi,it->gpt", gl_occ_a, greenp_a_mixed, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
-        glgp_b = jnp.einsum(
-            "gpi,it->gpt", gl_occ_b, greenp_b_mixed, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
         e2_2_3 = jnp.sum(
             _mode_quadratic_batched_realimag(
                 trial_data,
@@ -768,13 +746,9 @@ def _ptuccsd_mode_energy_common_uw_rh(
         green_occ = reference[:nocc, :] @ half_green[:, vir]
         # P = C^* H_v - S_v = B [H_v; -I], B = [C^*, S_v].
         # Store coefficients in this small basis, never full G or P.
-        greenp_coeff = jnp.vstack(
-            [half_green[:, vir], -jnp.eye(nvir, dtype=half_green.dtype)]
-        )
+        greenp_coeff = jnp.vstack([half_green[:, vir], -jnp.eye(nvir, dtype=half_green.dtype)])
         h1_trial = jnp.vstack([reference.T @ h1, h1[vir, :]])
-        e1 = jnp.einsum(
-            "iq,iq->", h1_trial[:nocc, :], half_green, optimize="optimal"
-        )
+        e1 = jnp.einsum("iq,iq->", h1_trial[:nocc, :], half_green, optimize="optimal")
         return half_green, green_occ, greenp_coeff, h1_trial, e1
 
     half_green_a, green_occ_a, greenp_a, h1_trial_a, e1_a = spin_common(
@@ -794,24 +768,16 @@ def _ptuccsd_mode_energy_common_uw_rh(
         green_occ_b,
         cfg,
     )
-    theta = 0.5 * jnp.einsum(
-        "pt,pt->", green_occ_a, applied_a, optimize="optimal"
-    )
-    theta += 0.5 * jnp.einsum(
-        "pt,pt->", green_occ_b, applied_b, optimize="optimal"
-    )
+    theta = 0.5 * jnp.einsum("pt,pt->", green_occ_a, applied_a, optimize="optimal")
+    theta += 0.5 * jnp.einsum("pt,pt->", green_occ_b, applied_b, optimize="optimal")
     # The physical correction is B @ combo2_coeff @ H. Fold the occupied
     # reference block into its coefficients, allowing nonidentity occupied
     # gauges and reference components outside the retained FNO space.
     combo2_a = 2.0 * (greenp_a @ applied_a.T) @ trial_data.mo_t_a.conj()[:noa, :]
     combo2_b = 2.0 * (greenp_b @ applied_b.T) @ trial_data.mo_t_b.conj()[:nob, :]
     e1_2 = e1_0 * theta
-    e1_2 -= 0.5 * jnp.einsum(
-        "pi,ip->", combo2_a, half_green_a @ h1_trial_a.T, optimize="optimal"
-    )
-    e1_2 -= 0.5 * jnp.einsum(
-        "pi,ip->", combo2_b, half_green_b @ h1_trial_b.T, optimize="optimal"
-    )
+    e1_2 -= 0.5 * jnp.einsum("pi,ip->", combo2_a, half_green_a @ h1_trial_a.T, optimize="optimal")
+    e1_2 -= 0.5 * jnp.einsum("pi,ip->", combo2_b, half_green_b @ h1_trial_b.T, optimize="optimal")
 
     return PtuccsdModeEnergyCommon(
         half_green_a=half_green_a,
@@ -856,12 +822,8 @@ def _ptuccsd_mode_chol_terms(
 
     noa, nob = trial_data.nocc
     cfg = meas_ctx.cfg
-    reference_occ_a = trial_data.mo_t_a.conj()[:noa, :].astype(
-        cfg.mixed_complex_dtype
-    )
-    reference_occ_b = trial_data.mo_t_b.conj()[:nob, :].astype(
-        cfg.mixed_complex_dtype
-    )
+    reference_occ_a = trial_data.mo_t_a.conj()[:noa, :].astype(cfg.mixed_complex_dtype)
+    reference_occ_b = trial_data.mo_t_b.conj()[:nob, :].astype(cfg.mixed_complex_dtype)
     greenp_a = common.greenp_coeff_a.astype(cfg.mixed_complex_dtype)
     greenp_b = common.greenp_coeff_b.astype(cfg.mixed_complex_dtype)
     combo2_a = common.combo2_coeff_a.astype(cfg.mixed_complex_dtype)
@@ -875,12 +837,8 @@ def _ptuccsd_mode_chol_terms(
         chol_b_i: jax.Array,
         rot_chol_b_i: jax.Array,
     ) -> jax.Array:
-        lg_i = jnp.einsum(
-            "iq,iq->", rot_chol_a_i, common.half_green_a, optimize="optimal"
-        )
-        lg_i += jnp.einsum(
-            "iq,iq->", rot_chol_b_i, common.half_green_b, optimize="optimal"
-        )
+        lg_i = jnp.einsum("iq,iq->", rot_chol_a_i, common.half_green_a, optimize="optimal")
+        lg_i += jnp.einsum("iq,iq->", rot_chol_b_i, common.half_green_b, optimize="optimal")
         lg1_a_i = jnp.einsum(
             "ip,jp->ij",
             rot_chol_a_i,
@@ -919,23 +877,27 @@ def _ptuccsd_mode_chol_terms(
         e221_i = -0.5 * lt2g_i * lg_i
         e222_i = 0.5 * (
             jnp.einsum(
-                "ij,ij->", lg1_a_i.astype(cfg.mixed_complex_dtype), gl_combo_a_i,
+                "ij,ij->",
+                lg1_a_i.astype(cfg.mixed_complex_dtype),
+                gl_combo_a_i,
                 optimize="optimal",
             )
             + jnp.einsum(
-                "ij,ij->", lg1_b_i.astype(cfg.mixed_complex_dtype), gl_combo_b_i,
+                "ij,ij->",
+                lg1_b_i.astype(cfg.mixed_complex_dtype),
+                gl_combo_b_i,
                 optimize="optimal",
             )
         )
 
         gl_occ_a_i = reference_occ_a @ gl_trial_a_i
         gl_occ_b_i = reference_occ_b @ gl_trial_b_i
-        glgp_a_i = jnp.einsum(
-            "pi,it->pt", gl_occ_a_i, greenp_a, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
-        glgp_b_i = jnp.einsum(
-            "pi,it->pt", gl_occ_b_i, greenp_b, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
+        glgp_a_i = jnp.einsum("pi,it->pt", gl_occ_a_i, greenp_a, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
+        )
+        glgp_b_i = jnp.einsum("pi,it->pt", gl_occ_b_i, greenp_b, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
+        )
         e223_i = _mode_quadratic_batched_realimag(
             trial_data,
             glgp_a_i[None, ...],
@@ -965,41 +927,25 @@ def _ptuccsd_mode_chol_terms(
         )
         return terms
 
-    lg_a = jnp.einsum(
-        "giq,iq->g", rot_chol_a, common.half_green_a, optimize="optimal"
-    )
-    lg_b = jnp.einsum(
-        "giq,iq->g", rot_chol_b, common.half_green_b, optimize="optimal"
-    )
+    lg_a = jnp.einsum("giq,iq->g", rot_chol_a, common.half_green_a, optimize="optimal")
+    lg_b = jnp.einsum("giq,iq->g", rot_chol_b, common.half_green_b, optimize="optimal")
     lg = lg_a + lg_b
-    lg1_a = jnp.einsum(
-        "gip,jp->gij", rot_chol_a, common.half_green_a, optimize="optimal"
-    )
-    lg1_b = jnp.einsum(
-        "gip,jp->gij", rot_chol_b, common.half_green_b, optimize="optimal"
-    )
+    lg1_a = jnp.einsum("gip,jp->gij", rot_chol_a, common.half_green_a, optimize="optimal")
+    lg1_b = jnp.einsum("gip,jp->gij", rot_chol_b, common.half_green_b, optimize="optimal")
     e20 = 0.5 * lg * lg
-    e20 -= 0.5 * jnp.sum(
-        lg1_a * jnp.swapaxes(lg1_a, -1, -2), axis=(-1, -2)
-    )
-    e20 -= 0.5 * jnp.sum(
-        lg1_b * jnp.swapaxes(lg1_b, -1, -2), axis=(-1, -2)
-    )
+    e20 -= 0.5 * jnp.sum(lg1_a * jnp.swapaxes(lg1_a, -1, -2), axis=(-1, -2))
+    e20 -= 0.5 * jnp.sum(lg1_b * jnp.swapaxes(lg1_b, -1, -2), axis=(-1, -2))
     gl_trial_a = jnp.concatenate(
         [
             jnp.swapaxes(lg1_a, -1, -2).astype(cfg.mixed_complex_dtype),
-            _energy_gl_batched(
-                common.half_green_a, jnp.swapaxes(chol_a[:, vir_a, :], -1, -2), cfg
-            ),
+            _energy_gl_batched(common.half_green_a, jnp.swapaxes(chol_a[:, vir_a, :], -1, -2), cfg),
         ],
         axis=-1,
     )
     gl_trial_b = jnp.concatenate(
         [
             jnp.swapaxes(lg1_b, -1, -2).astype(cfg.mixed_complex_dtype),
-            _energy_gl_batched(
-                common.half_green_b, jnp.swapaxes(chol_b[:, vir_b, :], -1, -2), cfg
-            ),
+            _energy_gl_batched(common.half_green_b, jnp.swapaxes(chol_b[:, vir_b, :], -1, -2), cfg),
         ],
         axis=-1,
     )
@@ -1010,27 +956,27 @@ def _ptuccsd_mode_chol_terms(
     e221 = -0.5 * lt2g * lg
     e222 = 0.5 * (
         jnp.einsum(
-            "gij,gij->g", lg1_a.astype(cfg.mixed_complex_dtype), gl_combo_a,
+            "gij,gij->g",
+            lg1_a.astype(cfg.mixed_complex_dtype),
+            gl_combo_a,
             optimize="optimal",
         )
         + jnp.einsum(
-            "gij,gij->g", lg1_b.astype(cfg.mixed_complex_dtype), gl_combo_b,
+            "gij,gij->g",
+            lg1_b.astype(cfg.mixed_complex_dtype),
+            gl_combo_b,
             optimize="optimal",
         )
     )
 
-    gl_occ_a = jnp.einsum(
-        "ij,gjq->giq", reference_occ_a, gl_trial_a, optimize="optimal"
+    gl_occ_a = jnp.einsum("ij,gjq->giq", reference_occ_a, gl_trial_a, optimize="optimal")
+    gl_occ_b = jnp.einsum("ij,gjq->giq", reference_occ_b, gl_trial_b, optimize="optimal")
+    glgp_a = jnp.einsum("gpi,it->gpt", gl_occ_a, greenp_a, optimize="optimal").astype(
+        cfg.mixed_complex_dtype_testing
     )
-    gl_occ_b = jnp.einsum(
-        "ij,gjq->giq", reference_occ_b, gl_trial_b, optimize="optimal"
+    glgp_b = jnp.einsum("gpi,it->gpt", gl_occ_b, greenp_b, optimize="optimal").astype(
+        cfg.mixed_complex_dtype_testing
     )
-    glgp_a = jnp.einsum(
-        "gpi,it->gpt", gl_occ_a, greenp_a, optimize="optimal"
-    ).astype(cfg.mixed_complex_dtype_testing)
-    glgp_b = jnp.einsum(
-        "gpi,it->gpt", gl_occ_b, greenp_b, optimize="optimal"
-    ).astype(cfg.mixed_complex_dtype_testing)
     e223 = _mode_quadratic_batched_realimag(
         trial_data,
         glgp_a,
@@ -1108,9 +1054,16 @@ def _ptuccsd_mode_chol_index_moments_for_walkers(
     compute_projection_moments: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     return pt_sampling.head_moments(
-        common, chol_indices, ham_data, meas_ctx, trial_data, terms_fn=_local_cholesky_head_terms,
-        n_walker_chunks=n_walker_chunks, chol_batch_size=chol_batch_size,
-        theta_reference=theta_reference, compute_projection_moments=compute_projection_moments,
+        common,
+        chol_indices,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        terms_fn=_local_cholesky_head_terms,
+        n_walker_chunks=n_walker_chunks,
+        chol_batch_size=chol_batch_size,
+        theta_reference=theta_reference,
+        compute_projection_moments=compute_projection_moments,
     )
 
 
@@ -1208,20 +1161,31 @@ def configure_ptuccsd_mode_pair_sampling(
 ) -> PtuccsdModeMeasCtx:
     """Attach the exact Cholesky head and tail proposal to this measurement context."""
     return pt_sampling.configure_pair_sampling(
-        meas_ctx, sampling, guide_scores, n_chol=meas_ctx.rot_chol_a.shape[0],
+        meas_ctx,
+        sampling,
+        guide_scores,
+        n_chol=meas_ctx.rot_chol_a.shape[0],
     )
 
 
 def _local_cholesky_context_specs(ctx):
     specs = jax.tree.map(lambda _: P(), ctx)
-    return replace(specs, base=replace(specs.base, chol_b=P("model"),
-                                      rot_chol_a=P("model"), rot_chol_b=P("model")))
+    return replace(
+        specs,
+        base=replace(specs.base, chol_b=P("model"), rot_chol_a=P("model"), rot_chol_b=P("model")),
+    )
 
 
 def _local_cholesky_head_terms(common, indices, h, ctx, trial, *, n_chunks):
     return _ptuccsd_mode_chol_terms_for_walkers(
-        common, h.chol[indices], ctx.rot_chol_a[indices], ctx.chol_b[indices],
-        ctx.rot_chol_b[indices], ctx, trial, n_chunks=n_chunks,
+        common,
+        h.chol[indices],
+        ctx.rot_chol_a[indices],
+        ctx.chol_b[indices],
+        ctx.rot_chol_b[indices],
+        ctx,
+        trial,
+        n_chunks=n_chunks,
     )
 
 
@@ -1236,9 +1200,16 @@ def pair_sampled_ptuccsd_block_components(
 ) -> BlockComponentEstimate:
     """Return the exact complex block weight and sampled PT component numerator."""
     return pt_sampling.sample_block_components(
-        walkers, candidate_weights, rng_key, n_chunks, ham_data, meas_ctx, trial_data,
+        walkers,
+        candidate_weights,
+        rng_key,
+        n_chunks,
+        ham_data,
+        meas_ctx,
+        trial_data,
         common_fn=_ptuccsd_mode_energy_common_rw_rh,
-        terms_fn=_local_cholesky_head_terms, pair_fn=_ptuccsd_mode_chol_pair_terms,
+        terms_fn=_local_cholesky_head_terms,
+        pair_fn=_ptuccsd_mode_chol_pair_terms,
         context_specs_fn=_local_cholesky_context_specs,
     )
 
@@ -1276,11 +1247,17 @@ def stream_ptuccsd_mode_population_statistics(
 ) -> PtuccsdModePopulationStats:
     """Stream projected residual moments in walker and Cholesky batches."""
     return pt_sampling.stream_population_statistics(
-        walkers, candidate_weights, ham_data, meas_ctx, trial_data,
-        n_walker_chunks=n_walker_chunks, chol_batch_size=chol_batch_size,
+        walkers,
+        candidate_weights,
+        ham_data,
+        meas_ctx,
+        trial_data,
+        n_walker_chunks=n_walker_chunks,
+        chol_batch_size=chol_batch_size,
         common_batch=_ptuccsd_mode_population_common_batch,
         term_batch=_ptuccsd_mode_population_term_batch,
-        stats_type=PtuccsdModePopulationStats, label="PT-UCCSD",
+        stats_type=PtuccsdModePopulationStats,
+        label="PT-UCCSD",
     )
 
 
@@ -1304,10 +1281,16 @@ def select_ptuccsd_mode_pair_sampling(
     n_blocks: int,
 ) -> PtuccsdModePairTuningResult:
     return pt_sampling.select_pair_sampling(
-        stats, cfg, n_walkers=n_walkers, reference_guide_scores=reference_guide_scores,
-        calibration_std_ha=calibration_std_ha, calibration_source=calibration_source,
-        final_error_target_ha=final_error_target_ha, n_blocks=n_blocks,
-        sampling_type=PtuccsdModePairSamplingCfg, result_type=PtuccsdModePairTuningResult,
+        stats,
+        cfg,
+        n_walkers=n_walkers,
+        reference_guide_scores=reference_guide_scores,
+        calibration_std_ha=calibration_std_ha,
+        calibration_source=calibration_source,
+        final_error_target_ha=final_error_target_ha,
+        n_blocks=n_blocks,
+        sampling_type=PtuccsdModePairSamplingCfg,
+        result_type=PtuccsdModePairTuningResult,
     )
 
 
@@ -1329,13 +1312,22 @@ def retune_ptuccsd_mode_pair_sampling(
 ) -> BlockComponentRetuneResult:
     """Calibrate the production sampler on exact projected population statistics."""
     return pt_sampling.retune_pair_sampling(
-        state, params, ham_data, estimator_ctx, trial_data, guide_data=guide_data,
-        guide_meas_ops=guide_meas_ops, reference_overlap=reference_overlap_r,
-        advance_blocks=advance_blocks, tuning_cfg=tuning_cfg, target_error=target_error,
+        state,
+        params,
+        ham_data,
+        estimator_ctx,
+        trial_data,
+        guide_data=guide_data,
+        guide_meas_ops=guide_meas_ops,
+        reference_overlap=reference_overlap_r,
+        advance_blocks=advance_blocks,
+        tuning_cfg=tuning_cfg,
+        target_error=target_error,
         stream_statistics=stream_ptuccsd_mode_population_statistics,
         average_statistics=average_ptuccsd_mode_population_statistics,
         select_sampling=select_ptuccsd_mode_pair_sampling,
-        configure_sampling=configure_ptuccsd_mode_pair_sampling, label="PT-UCCSD",
+        configure_sampling=configure_ptuccsd_mode_pair_sampling,
+        label="PT-UCCSD",
     )
 
 
@@ -1370,7 +1362,6 @@ def _energy_components_uw_rh(
     )
 
 
-
 def initial_components_ptuccsd_mode_rw_rh(
     walker: jax.Array,
     ham_data: HamChol,
@@ -1389,17 +1380,20 @@ def initial_components_ptuccsd_mode_rw_rh(
     )
     # Vectorize each group even if production selected the scalar low-memory
     # path; initialization has only one representative walker.
-    batch_ctx = replace(meas_ctx, base=replace(
-        meas_ctx.base, cfg=replace(meas_ctx.cfg, memory_mode="high")
-    ))
+    batch_ctx = replace(
+        meas_ctx, base=replace(meas_ctx.base, cfg=replace(meas_ctx.cfg, memory_mode="high"))
+    )
 
     def local_sum(common, chol_a, rot_a, chol_b, rot_b, trial):
         tensors = (chol_a, rot_a, chol_b, rot_b)
         batch_size = meas_ctx.cfg.chol_batch_size
         nchol = chol_a.shape[0]
 
-        def terms(tensors):
-            values = _ptuccsd_mode_chol_terms(common, *tensors, batch_ctx, trial)
+        def terms(tensors: tuple[jax.Array, ...]):
+            chol_a, rot_a, chol_b, rot_b = tensors
+            values = _ptuccsd_mode_chol_terms(
+                common, chol_a, rot_a, chol_b, rot_b, batch_ctx, trial
+            )
             return jnp.sum(values, axis=0, dtype=jnp.complex128)
 
         total = jnp.zeros((2,), dtype=jnp.complex128)
@@ -1408,31 +1402,40 @@ def initial_components_ptuccsd_mode_rw_rh(
         nfull, remainder = divmod(nchol, batch_size)
 
         def accumulate(index, total):
-            batches = tuple(lax.dynamic_slice_in_dim(
-                tensor, index * batch_size, batch_size, axis=0
-            ) for tensor in tensors)
+            batches = tuple(
+                lax.dynamic_slice_in_dim(tensor, index * batch_size, batch_size, axis=0)
+                for tensor in tensors
+            )
             return total + terms(batches)
 
         if nfull:
             total = lax.fori_loop(0, nfull, accumulate, total)
         if remainder:
-            total = total + terms(tuple(t[nfull * batch_size:] for t in tensors))
+            total = total + terms(tuple(t[nfull * batch_size :] for t in tensors))
         if meas_ctx.cfg.chol_mesh is not None:
             total = lax.psum(total, "model")
         return total
 
-    args = (common, ham_data.chol, meas_ctx.rot_chol_a,
-            meas_ctx.chol_b, meas_ctx.rot_chol_b, trial_data)
+    args = (
+        common,
+        ham_data.chol,
+        meas_ctx.rot_chol_a,
+        meas_ctx.chol_b,
+        meas_ctx.rot_chol_b,
+        trial_data,
+    )
     if meas_ctx.cfg.chol_mesh is not None:
         chol_sum = jax.shard_map(
-            local_sum, mesh=meas_ctx.cfg.chol_mesh,
+            local_sum,
+            mesh=meas_ctx.cfg.chol_mesh,
             in_specs=(P(), P("model"), P("model"), P("model"), P("model"), P()),
             out_specs=P(),
         )(*args)
     else:
         chol_sum = local_sum(*args)
-    return jnp.stack((common.theta, common.electronic_0_base + chol_sum[0],
-                      common.h_t_base + chol_sum[1]))
+    return jnp.stack(
+        (common.theta, common.electronic_0_base + chol_sum[0], common.h_t_base + chol_sum[1])
+    )
 
 
 def components_ptuccsd_mode_uw_rh(
@@ -1601,9 +1604,7 @@ def make_ptuccsd_mode_estimator_ops(
     """
 
     if sys.walker_kind.lower() != "restricted" or sys.nup < sys.ndn:
-        raise ValueError(
-            "PT-UCCSD mode estimators require a restricted walker with nup >= ndn."
-        )
+        raise ValueError("PT-UCCSD mode estimators require a restricted walker with nup >= ndn.")
     if component_tuning is not None and component_sampling is None:
         raise ValueError("component_tuning requires an equilibration component_sampling config.")
     cfg = PtuccsdModeMeasCfg(
@@ -1627,14 +1628,16 @@ def make_ptuccsd_mode_estimator_ops(
             component_sampling=sampling_for_hamiltonian(component_sampling, ham_data),
         ),
         build_estimator_ctx_from_guide=lambda ham_data, trial_data, guide_data, guide_ctx: build_ptuccsd_mode_meas_ctx(
-            ham_data, trial_data, cfg, n_mode_chunks=n_mode_chunks,
+            ham_data,
+            trial_data,
+            cfg,
+            n_mode_chunks=n_mode_chunks,
             component_sampling=sampling_for_hamiltonian(component_sampling, ham_data),
-            guide_data=guide_data, guide_ctx=guide_ctx,
+            guide_data=guide_data,
+            guide_ctx=guide_ctx,
         ),
         block_components=(
-            pair_sampled_ptuccsd_block_components
-            if component_sampling is not None
-            else None
+            pair_sampled_ptuccsd_block_components if component_sampling is not None else None
         ),
         retune_block_components=(
             partial(retune_ptuccsd_mode_pair_sampling, tuning_cfg=component_tuning)

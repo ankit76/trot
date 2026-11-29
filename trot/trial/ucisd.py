@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -13,9 +15,9 @@ from .doubles_contract import apply_doubles, apply_pair_kernel
 
 
 def build_ucisd_kernel(
-    ci2aa: jax.Array,
-    ci2ab: jax.Array,
-    ci2bb: jax.Array,
+    ci2aa: jax.Array | np.ndarray,
+    ci2ab: jax.Array | np.ndarray,
+    ci2bb: jax.Array | np.ndarray,
 ) -> jax.Array:
     """Return the symmetric UCISD doubles kernel in combined pair space.
 
@@ -37,18 +39,14 @@ def build_ucisd_kernel(
     nob, nvb, nob_2, nvb_2 = ci2bb.shape
     if (noa_2, nva_2) != (noa, nva):
         raise ValueError(
-            "ci2aa must have shape (nocc_a, nvir_a, nocc_a, nvir_a), "
-            f"got {ci2aa.shape}."
+            "ci2aa must have shape (nocc_a, nvir_a, nocc_a, nvir_a), " f"got {ci2aa.shape}."
         )
     if (nob_2, nvb_2) != (nob, nvb):
         raise ValueError(
-            "ci2bb must have shape (nocc_b, nvir_b, nocc_b, nvir_b), "
-            f"got {ci2bb.shape}."
+            "ci2bb must have shape (nocc_b, nvir_b, nocc_b, nvir_b), " f"got {ci2bb.shape}."
         )
     if ci2ab.shape != (noa, nva, nob, nvb):
-        raise ValueError(
-            f"ci2ab must have shape {(noa, nva, nob, nvb)}, got {ci2ab.shape}."
-        )
+        raise ValueError(f"ci2ab must have shape {(noa, nva, nob, nvb)}, got {ci2ab.shape}.")
 
     da = int(noa * nva)
     db = int(nob * nvb)
@@ -113,7 +111,9 @@ class UcisdKTrial(_UcisdSpace):
         if self.mo_coeff_b.shape != (self.norb, self.norb):
             raise ValueError("mo_coeff_b must contain the full beta orbital rotation.")
         if self.mo_coeff_a.shape[0] != self.norb or self.mo_coeff_a.shape[1] < self.nocc[0]:
-            raise ValueError("mo_coeff_a must contain the occupied alpha orbitals in the full basis.")
+            raise ValueError(
+                "mo_coeff_a must contain the occupied alpha orbitals in the full basis."
+            )
         if self.k.ndim != 2:
             raise ValueError(f"k must have rank 2, got shape {self.k.shape}.")
         combined_dim = sum(self.pair_dim)
@@ -133,7 +133,10 @@ class UcisdKTrial(_UcisdSpace):
         a = self.c1a.shape
         b = self.c1b.shape
         return UcisdTrial(
-            self.mo_coeff_a, self.mo_coeff_b, self.c1a, self.c1b,
+            self.mo_coeff_a,
+            self.mo_coeff_b,
+            self.c1a,
+            self.c1b,
             self.k[:da, :da].reshape(*a, *a),
             self.k[:da, da:].reshape(*a, *b),
             self.k[da:, da:].reshape(*b, *b),
@@ -227,15 +230,13 @@ def k_overlap_r(walker: jax.Array, trial_data: UcisdKTrial) -> jax.Array:
     return _restricted_overlap(walker, trial_data, k_quadratic)
 
 
-def make_ucisd_k_trial_data(data: dict, sys: System) -> UcisdKTrial:
+def make_ucisd_k_trial_data(data: Mapping[str, Any], sys: System) -> UcisdKTrial:
     """Build an exact combined-K UCISD trial from K or dense spin blocks."""
     del sys
     if "k" in data:
         kernel = jnp.asarray(data["k"])
     elif all(key in data for key in ("ci2aa", "ci2ab", "ci2bb")):
-        kernel = build_ucisd_kernel(
-            data["ci2aa"], data["ci2ab"], data["ci2bb"]
-        )
+        kernel = build_ucisd_kernel(data["ci2aa"], data["ci2ab"], data["ci2bb"])
     else:
         raise KeyError("K-native UCISD trial data requires 'k' or all three dense ci2 blocks.")
 
@@ -256,8 +257,7 @@ def make_ucisd_k_trial_ops(sys: System) -> TrialOps:
     """Build combined-K UCISD trial operations for restricted walkers."""
     if sys.walker_kind.lower() != "restricted":
         raise ValueError(
-            "UCISD K trial currently supports only restricted walkers, got: "
-            f"{sys.walker_kind}"
+            "UCISD K trial currently supports only restricted walkers, got: " f"{sys.walker_kind}"
         )
     return TrialOps(overlap=k_overlap_r, get_rdm1=get_rdm1)
 
@@ -421,7 +421,7 @@ def make_ucisd_trial_ops(sys: System) -> TrialOps:
     )
 
 
-def make_ucisd_trial_data(data: dict, sys: System) -> UcisdTrial:
+def make_ucisd_trial_data(data: Mapping[str, Any], sys: System) -> UcisdTrial:
     """Build a spin-block trial for unrestricted/generalized walkers and raw-tensor operations."""
     return UcisdTrial(
         mo_coeff_a=jnp.asarray(data["mo_coeff_a"]),

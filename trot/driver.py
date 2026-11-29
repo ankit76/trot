@@ -183,8 +183,7 @@ def _analyze_component_estimator_errors(
 
     if error_method not in ("gamma", "blocking"):
         raise ValueError(
-            "error_method must be either 'gamma' or 'blocking'; "
-            f"received {error_method!r}"
+            "error_method must be either 'gamma' or 'blocking'; " f"received {error_method!r}"
         )
 
     blocking = blocking_analysis_components(
@@ -821,7 +820,8 @@ def _make_run_mixed_estimator_blocks_with_auto_chunks(
     """Build the mixed scanner and optionally select walker chunking."""
 
     guide_leaf_indices = {
-        id(leaf): i for i, leaf in enumerate(jax.tree_util.tree_leaves(guide_meas_ctx))
+        id(leaf): i
+        for i, leaf in enumerate(jax.tree_util.tree_leaves(guide_meas_ctx))
         if isinstance(leaf, jax.Array)
     }
     shared_context_leaves = tuple(
@@ -830,7 +830,7 @@ def _make_run_mixed_estimator_blocks_with_auto_chunks(
         if isinstance(leaf, jax.Array) and id(leaf) in guide_leaf_indices
     )
 
-    def build(candidate_params: QmcParams) -> Callable:
+    def build(candidate_params: QmcParams) -> Any:
         return make_run_mixed_estimator_blocks(
             mixed_block_fn=mixed_block_fn,
             sys=sys,
@@ -974,7 +974,9 @@ def run_qmc(
 
     if runtime is not None:
         ham_data, prop_ctx, (meas_ctx,) = runtime.inputs(
-            ham_data=ham_data, prop_ctx=prop_ctx, contexts=(meas_ctx,),
+            ham_data=ham_data,
+            prop_ctx=prop_ctx,
+            contexts=(meas_ctx,),
             retune=meas_ops.retune_block_energy is not None,
             local_sampling=params.local_cholesky_sampling,
         )
@@ -999,8 +1001,11 @@ def run_qmc(
     def prepare_sampling():
         nonlocal ham_data, prop_ctx, meas_ctx
         ham_data, prop_ctx, (meas_ctx,) = prepare_local_cholesky_sampling(
-            ham_data, prop_ctx, (meas_ctx,),
-            enabled=params.local_cholesky_sampling, runtime=runtime,
+            ham_data,
+            prop_ctx,
+            (meas_ctx,),
+            enabled=params.local_cholesky_sampling,
+            runtime=runtime,
         )
 
     if meas_ops.retune_block_energy is None:
@@ -1163,7 +1168,11 @@ def run_qmc(
     t_mark = time.perf_counter()
     print("\nSampling:\n")
     sample_writer = BlockSampleWriter(
-        sample_dir, driver="qmc", sys=sys, params=params, h0=ham_data.h0,
+        sample_dir,
+        driver="qmc",
+        sys=sys,
+        params=params,
+        h0=ham_data.h0 if sample_dir is not None else None,
     )
     if target_error is None:
         target_error = 0.0
@@ -1432,7 +1441,8 @@ def run_mixed_estimator_qmc(
 
     if runtime is not None:
         ham_data, guide_prop_ctx, (guide_meas_ctx, estimator_ctx) = runtime.inputs(
-            ham_data=ham_data, prop_ctx=guide_prop_ctx,
+            ham_data=ham_data,
+            prop_ctx=guide_prop_ctx,
             contexts=(guide_meas_ctx, estimator_ctx),
             retune=tune_guide is not None or estimator_ops.retune_block_components is not None,
             local_sampling=params.local_cholesky_sampling,
@@ -1468,15 +1478,19 @@ def run_mixed_estimator_qmc(
     def prepare_sampling():
         nonlocal ham_data, guide_prop_ctx, guide_meas_ctx, estimator_ctx
         ham_data, guide_prop_ctx, (guide_meas_ctx, estimator_ctx) = prepare_local_cholesky_sampling(
-            ham_data, guide_prop_ctx, (guide_meas_ctx, estimator_ctx),
-            enabled=params.local_cholesky_sampling, runtime=runtime,
+            ham_data,
+            guide_prop_ctx,
+            (guide_meas_ctx, estimator_ctx),
+            enabled=params.local_cholesky_sampling,
+            runtime=runtime,
         )
 
     if tune_guide is None and estimator_ops.retune_block_components is None:
         prepare_sampling()
 
     if observable_names:
-        mixed_block_fn = partial(mixed_block_fn, observable_names=observable_names)
+        # Custom blocks only need this keyword when observables are requested.
+        mixed_block_fn = partial(cast(Callable, mixed_block_fn), observable_names=observable_names)
     if mesh is None or mesh.size == 1:
         mixed_block_fn_sr = mixed_block_fn
     else:
@@ -1509,7 +1523,7 @@ def run_mixed_estimator_qmc(
 
     params, run_blocks = build_blocks(params, state, guide_meas_ctx, estimator_ctx)
 
-    def advance(state_i: PropState, n_blocks: int):
+    def advance(state_i: PropState, n_blocks: int) -> tuple[PropState, dict[str, jax.Array]]:
         return run_blocks(
             state_i,
             ham_data=ham_data,
@@ -1529,9 +1543,7 @@ def run_mixed_estimator_qmc(
         energy = estimator_ops.combine_energy(ham_data.h0, mean_components)
         return float(np.real(np.asarray(energy).reshape(())))
 
-    shift_energy_label = (
-        "Shift" if estimator_ops.use_for_population_control else "Guide"
-    )
+    shift_energy_label = "Shift" if estimator_ops.use_for_population_control else "Guide"
     run_started = time.perf_counter()
     print("\nMixed-estimator equilibration:\n")
     print_every = params.n_eql_blocks // 5 if params.n_eql_blocks >= 5 else 0
@@ -1600,9 +1612,7 @@ def run_mixed_estimator_qmc(
         equilibration_estimator_components = jnp.concatenate(
             equilibration_estimator_component_chunks
         )
-        equilibration_estimator_weights = jnp.concatenate(
-            equilibration_estimator_weight_chunks
-        )
+        equilibration_estimator_weights = jnp.concatenate(equilibration_estimator_weight_chunks)
     else:
         equilibration_energies = jnp.zeros((0,), dtype=jnp.result_type(state.e_estimate))
         equilibration_weights = jnp.zeros((0,), dtype=jnp.result_type(state.weights))
@@ -1710,10 +1720,7 @@ def run_mixed_estimator_qmc(
         prepare_sampling()
         params, run_blocks = build_blocks(params, state, guide_meas_ctx, estimator_ctx)
         if settling_blocks > 0:
-            print(
-                "\nPost-estimator-tuning settling: "
-                f"{settling_blocks} blocks"
-            )
+            print("\nPost-estimator-tuning settling: " f"{settling_blocks} blocks")
             settling_chunk = max(1, settling_blocks // 5)
             for start in range(0, settling_blocks, settling_chunk):
                 n = min(settling_chunk, settling_blocks - start)
@@ -1737,7 +1744,11 @@ def run_mixed_estimator_qmc(
 
     print("\nMixed-estimator sampling:\n")
     sample_writer = BlockSampleWriter(
-        sample_dir, driver="mixed_estimator", sys=sys, params=params, h0=ham_data.h0,
+        sample_dir,
+        driver="mixed_estimator",
+        sys=sys,
+        params=params,
+        h0=ham_data.h0,
         component_names=estimator_ops.component_names,
         guide_energy_label=shift_energy_label,
         estimator_outlier_zeta=(
@@ -1816,8 +1827,7 @@ def run_mixed_estimator_qmc(
         )
         estimator_stderr_text = (
             f"{float(estimator_progress_stderr):15.3e}"
-            if estimator_progress_stderr is not None
-            and np.isfinite(estimator_progress_stderr)
+            if estimator_progress_stderr is not None and np.isfinite(estimator_progress_stderr)
             else f"{'unavailable':>15s}"
         )
         batch_finished = time.perf_counter()
@@ -1894,14 +1904,12 @@ def run_mixed_estimator_qmc(
         guide_block_weights,
         error_method=params.error_method,
     )
-    estimator_block_proxy_energies, estimator_block_keep_mask = (
-        component_estimator_outlier_mask(
-            ham_data.h0,
-            estimator_block_weights,
-            estimator_block_components,
-            estimator_ops.combine_energy,
-            zeta=estimator_outlier_zeta,
-        )
+    estimator_block_proxy_energies, estimator_block_keep_mask = component_estimator_outlier_mask(
+        ham_data.h0,
+        estimator_block_weights,
+        estimator_block_components,
+        estimator_ops.combine_energy,
+        zeta=estimator_outlier_zeta,
     )
     n_estimator_blocks = int(estimator_block_keep_mask.size)
     n_estimator_blocks_retained = int(np.count_nonzero(estimator_block_keep_mask))
@@ -2176,7 +2184,11 @@ def run_mixed_qmc(
     # sampling
     print("\nSampling:\n")
     sample_writer = BlockSampleWriter(
-        sample_dir, driver="mixed_pt2ccsd", sys=sys, params=params, h0=ham_data.h0,
+        sample_dir,
+        driver="mixed_pt2ccsd",
+        sys=sys,
+        params=params,
+        h0=ham_data.h0,
         error_method="blocking",
     )
     if target_error is None:
@@ -2259,9 +2271,7 @@ def run_mixed_qmc(
             f"{dt_per_block:9.3f}  "
             f"{elapsed:8.1f}"
         )
-        stop_for_error = (
-            guide_se is not None and guide_se <= target_error and target_error > 0.0
-        )
+        stop_for_error = guide_se is not None and guide_se <= target_error and target_error > 0.0
         sample_writer.write(
             start + n,
             sampling_complete=start + n == params.n_blocks or stop_for_error,

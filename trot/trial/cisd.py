@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -33,7 +34,9 @@ def build_spin_adapted_kernel(ci2: jax.Array) -> jax.Array:
     return 2.0 * direct - exchange
 
 
-def host_spin_adapted_kernel(amplitudes: np.ndarray, *, order: str = "C") -> np.ndarray:
+def host_spin_adapted_kernel(
+    amplitudes: np.ndarray, *, order: Literal["C", "F"] = "C"
+) -> np.ndarray:
     """Build real K a slab at a time for transfer to a device or LAPACK."""
     amplitudes = np.asarray(amplitudes)
     if amplitudes.ndim != 4:
@@ -209,7 +212,7 @@ def k_overlap_r(walker: jax.Array, trial_data: CisdKTrial) -> jax.Array:
     return _restricted_overlap(walker, trial_data, k_quadratic)
 
 
-def make_cisd_k_trial_data(data: dict, sys: System) -> CisdKTrial:
+def make_cisd_k_trial_data(data: Mapping[str, Any], sys: System) -> CisdKTrial:
     """Build an exact K-native trial from ``k`` or a temporary dense ``ci2``.
 
     The returned trial always stores ``ci1`` and K in float64. If ``ci2`` is
@@ -363,7 +366,7 @@ def make_cisd_trial_ops(sys: System, memory_mode: Literal["high", "low"] = "high
     return TrialOps(overlap=overlap, get_rdm1=get_rdm1)
 
 
-def make_cisd_trial_data(data: dict, sys: System) -> CisdTrial:
+def make_cisd_trial_data(data: Mapping[str, Any], sys: System) -> CisdTrial:
     """Build the four-index trial for callers that operate on raw CI amplitudes."""
     ci1 = jnp.asarray(data["ci1"])
     ci2 = jnp.asarray(data["ci2"])

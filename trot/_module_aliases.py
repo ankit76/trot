@@ -2,9 +2,9 @@
 
 import sys
 from importlib import import_module
+from importlib.abc import Loader
 from importlib.util import spec_from_loader
 from types import ModuleType
-
 
 _RENAMES = {
     f"trot.{package}.{old}": f"trot.{package}.{new}"
@@ -23,7 +23,10 @@ _RENAMES = {
 # from the same name in the original four-index module.
 _K_NAMES = {
     "trot.trial.cisd_k": {"overlap_r": "k_overlap_r"},
-    "trot.trial.ucisd_k": {"overlap_r": "k_overlap_r", "_combined_pair_vector": "combined_pair_vector"},
+    "trot.trial.ucisd_k": {
+        "overlap_r": "k_overlap_r",
+        "_combined_pair_vector": "combined_pair_vector",
+    },
     "trot.meas.cisd_k": {"build_meas_ctx": "build_k_meas_ctx"},
     "trot.meas.ucisd_k": {
         "build_meas_ctx": "build_k_meas_ctx",
@@ -56,7 +59,7 @@ class _DenseKAlias(ModuleType):
         return sorted(set(dir(self._target)) | self._names.keys())
 
 
-class _RenamedModuleFinder:
+class _RenamedModuleFinder(Loader):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in _RENAMES:
             return spec_from_loader(fullname, self)
@@ -73,12 +76,16 @@ class _RenamedModuleFinder:
             module.__dict__.update(_target=target, _names=_K_NAMES[name])
             module.__class__ = _DenseKAlias
             if name == "trot.meas.cisd_k":
-                module.__all__ = [
-                    "CisdKMeasCtx", "build_meas_ctx", "energy_kernel_rw_rh",
-                    "force_bias_kernel_rw_rh", "get_cisd_k_meas_cfg", "make_cisd_k_meas_ops",
+                module.__dict__["__all__"] = [
+                    "CisdKMeasCtx",
+                    "build_meas_ctx",
+                    "energy_kernel_rw_rh",
+                    "force_bias_kernel_rw_rh",
+                    "get_cisd_k_meas_cfg",
+                    "make_cisd_k_meas_ops",
                 ]
             else:
-                module.__all__ = [key for key in dir(module) if not key.startswith("_")]
+                module.__dict__["__all__"] = [key for key in dir(module) if not key.startswith("_")]
         else:
             sys.modules[name] = target
 

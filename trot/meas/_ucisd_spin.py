@@ -1,4 +1,5 @@
 """Spin-block UCISD kernels for independent spin walkers and bounded-memory energy."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ from ..trial.ucisd import UcisdTrial
 from .chol_contract import contract_cholesky, contract_half_rotated
 
 if TYPE_CHECKING:
+    from .ptuccsd import PtuccsdMeasCfg
     from .ucisd import UcisdMeasCfg, UcisdMeasCtx
 
 
@@ -107,9 +109,7 @@ def force_bias_kernel_uw_rh(
     ci1gp_b = jnp.einsum("pt,it->pi", c1b, greenp_b, optimize="optimal")
     gci1gp_a = jnp.einsum("pj,pi->ij", green_a, ci1gp_a, optimize="optimal")
     gci1gp_b = jnp.einsum("pj,pi->ij", green_b, ci1gp_b, optimize="optimal")
-    fb_1_2 = -contract_cholesky(chol_a, gci1gp_a, cfg) - contract_cholesky(
-        chol_b, gci1gp_b, cfg
-    )
+    fb_1_2 = -contract_cholesky(chol_a, gci1gp_a, cfg) - contract_cholesky(chol_b, gci1gp_b, cfg)
     fb_1 = fb_1_1 + fb_1_2
 
     # double excitations
@@ -562,24 +562,36 @@ def energy_kernel_uw_rh(
         glgp_b = jnp.einsum("gpi,it->gpt", gl_b, greenp_b, optimize="optimal").astype(
             cfg.mixed_complex_dtype_testing
         )
-        l2ci2_a = 0.5 * jnp.sum(apply_doubles(
-            c2aa,
-            glgp_a,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_a, axis=(-2, -1))
-        l2ci2_b = 0.5 * jnp.sum(apply_doubles(
-            c2bb,
-            glgp_b,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_b, axis=(-2, -1))
-        l2c2ab = jnp.sum(apply_doubles(
-            c2ab,
-            glgp_a,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_b, axis=(-2, -1))
+        l2ci2_a = 0.5 * jnp.sum(
+            apply_doubles(
+                c2aa,
+                glgp_a,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_a,
+            axis=(-2, -1),
+        )
+        l2ci2_b = 0.5 * jnp.sum(
+            apply_doubles(
+                c2bb,
+                glgp_b,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_b,
+            axis=(-2, -1),
+        )
+        l2c2ab = jnp.sum(
+            apply_doubles(
+                c2ab,
+                glgp_a,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_b,
+            axis=(-2, -1),
+        )
         e2_2_3 = l2ci2_a.sum() + l2ci2_b.sum() + l2c2ab.sum()
         return e2_2_2_2, e2_2_3
 
@@ -602,7 +614,9 @@ def energy_kernel_uw_rh(
         def accumulate(index, carry):
             batches = tuple(
                 jax.lax.dynamic_slice_in_dim(
-                    flat, index * batch_size * row_size, batch_size * row_size,
+                    flat,
+                    index * batch_size * row_size,
+                    batch_size * row_size,
                 ).reshape((batch_size,) + tensor.shape[1:])
                 for flat, row_size, tensor in zip(flat_tensors, row_sizes, chol_tensors)
             )
@@ -618,8 +632,10 @@ def energy_kernel_uw_rh(
             # Pad only the final partial batch, never the full Hamiltonian.
             padding = ((0, batch_size - remainder), (0, 0), (0, 0))
             batches = tuple(
-                jnp.pad(flat[nfull * batch_size * row_size :].reshape(
-                    (remainder,) + tensor.shape[1:]), padding)
+                jnp.pad(
+                    flat[nfull * batch_size * row_size :].reshape((remainder,) + tensor.shape[1:]),
+                    padding,
+                )
                 for flat, row_size, tensor in zip(flat_tensors, row_sizes, chol_tensors)
             )
             tail = contract_doubles(*jax.lax.optimization_barrier(batches))
@@ -1145,7 +1161,7 @@ def _energy_gl_batched_realimag(
 def _beta_matrix_to_alpha_basis(
     matrix_b: jax.Array,
     mo_coeff_b: jax.Array,
-    cfg: UcisdMeasCfg,
+    cfg: UcisdMeasCfg | PtuccsdMeasCfg,
 ) -> jax.Array:
     """Return ``C_b.conj() @ matrix_b @ C_b.T`` in the mixed dtype."""
     if jnp.issubdtype(mo_coeff_b.dtype, jnp.complexfloating):
@@ -1168,7 +1184,7 @@ def _spin_sum_chol_contract(
     matrix_a: jax.Array,
     matrix_b: jax.Array,
     mo_coeff_b: jax.Array,
-    cfg: UcisdMeasCfg,
+    cfg: UcisdMeasCfg | PtuccsdMeasCfg,
 ) -> jax.Array:
     """Contract alpha and beta matrices once in the alpha orbital basis.
 

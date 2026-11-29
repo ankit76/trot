@@ -55,7 +55,9 @@ def sampler(request):
             tuning=restricted.PtccsdModePairTuningCfg,
             estimator=partial(
                 restricted.make_ptccsd_thouless_mode_estimator_ops,
-                case.sys, mixed_precision=False, n_mode_chunks=2,
+                case.sys,
+                mixed_precision=False,
+                n_mode_chunks=2,
             ),
             guide=restricted.make_ptccsd_thouless_mode_meas_ops(
                 case.sys, mixed_precision=False, exponentiate_t2=False
@@ -75,7 +77,10 @@ def sampler(request):
         tuning=unrestricted.PtuccsdModePairTuningCfg,
         estimator=partial(
             unrestricted.make_ptuccsd_mode_estimator_ops,
-            sys, mixed_precision=False, testing=True, n_mode_chunks=3,
+            sys,
+            mixed_precision=False,
+            testing=True,
+            n_mode_chunks=3,
         ),
         guide=unrestricted.make_ptuccsd_mode_meas_ops(sys, mixed_precision=False),
         block_components=unrestricted.pair_sampled_ptuccsd_block_components,
@@ -190,10 +195,18 @@ def test_component_tuning_installs_selected_context(sampler):
         pytest.fail("Calibrating from one population advanced propagation")
 
     result = ops.retune_block_components(
-        state, jnp.zeros((0, 3), dtype=complex), jnp.zeros(0, dtype=complex),
-        SimpleNamespace(n_blocks=20), sampler.ham, ctx, sampler.trial,
-        guide_data=sampler.trial, guide_meas_ops=sampler.guide, guide_meas_ctx=None,
-        advance_blocks=unexpected_advance, target_error=None,
+        state,
+        jnp.zeros((0, 3), dtype=complex),
+        jnp.zeros(0, dtype=complex),
+        SimpleNamespace(n_blocks=20),
+        sampler.ham,
+        ctx,
+        sampler.trial,
+        guide_data=sampler.trial,
+        guide_meas_ops=sampler.guide,
+        guide_meas_ctx=None,
+        advance_blocks=unexpected_advance,
+        target_error=None,
     )
     assert result.state is state
     selected = result.estimator_ctx.component_sampling

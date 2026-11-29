@@ -1,4 +1,5 @@
 """Precision-policy regressions for the dense PT2 component estimator."""
+
 from trot import config
 
 config.configure_once()
@@ -148,9 +149,9 @@ def test_half_rotation_with_general_reference_and_nonsymmetric_factors(complex_t
     sys, ham, trial, walkers = _case(complex_tensors)
     # Rotation cannot assume that the occupied reference block is identity,
     # or that Cholesky transposes can be interchanged.
-    occupied_change = jnp.asarray([[.1, .2, 0], [0, .1, -.2], [.03, 0, .1]])
-    trial = replace(trial, mo_t=trial.mo_t.at[:trial.nocc].add(occupied_change))
-    ham = replace(ham, chol=ham.chol.at[:, 0, 1].add(.07))
+    occupied_change = jnp.asarray([[0.1, 0.2, 0], [0, 0.1, -0.2], [0.03, 0, 0.1]])
+    trial = replace(trial, mo_t=trial.mo_t.at[: trial.nocc].add(occupied_change))
+    ham = replace(ham, chol=ham.chol.at[:, 0, 1].add(0.07))
     ops = make_ptccsd_estimator_ops(sys, mixed_precision=False)
     ctx = ops.build_estimator_ctx(ham, trial)
     got = jax.jit(jax.vmap(ops.components, in_axes=(0, None, None, None)))(walkers, ham, ctx, trial)
@@ -200,7 +201,8 @@ def test_low_memory_loop_contracts_batches_not_single_vectors():
     body = scans[0].params["jaxpr"].jaxpr
     shapes = [
         v.aval.shape
-        for eqn in body.eqns if eqn.primitive.name == "dot_general"
+        for eqn in body.eqns
+        if eqn.primitive.name == "dot_general"
         for v in eqn.outvars
     ]
     assert (4, trial.nocc, trial.norb) in shapes

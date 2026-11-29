@@ -45,28 +45,20 @@ class PtuccsdTrial:
         norb = int(self.mo_t_a.shape[0])
         if self.t2aa.shape != (noa, nva, noa, nva):
             raise ValueError(
-                "t2aa must have shape (nocc_a,nvir_a,nocc_a,nvir_a); "
-                f"got {self.t2aa.shape}."
+                "t2aa must have shape (nocc_a,nvir_a,nocc_a,nvir_a); " f"got {self.t2aa.shape}."
             )
         if self.t2ab.shape != (noa, nva, nob, nvb):
-            raise ValueError(
-                f"t2ab must have shape {(noa, nva, nob, nvb)}; got {self.t2ab.shape}."
-            )
+            raise ValueError(f"t2ab must have shape {(noa, nva, nob, nvb)}; got {self.t2ab.shape}.")
         if self.t2bb.shape != (nob, nvb, nob, nvb):
             raise ValueError(
-                "t2bb must have shape (nocc_b,nvir_b,nocc_b,nvir_b); "
-                f"got {self.t2bb.shape}."
+                "t2bb must have shape (nocc_b,nvir_b,nocc_b,nvir_b); " f"got {self.t2bb.shape}."
             )
         if noa + nva > norb or nob + nvb > norb:
             raise ValueError("Retained trial orbitals exceed the full orbital dimension.")
         if self.mo_t_a.shape != (norb, noa):
-            raise ValueError(
-                f"mo_t_a must have shape {(norb, noa)}; got {self.mo_t_a.shape}."
-            )
+            raise ValueError(f"mo_t_a must have shape {(norb, noa)}; got {self.mo_t_a.shape}.")
         if self.mo_t_b.shape != (norb, nob):
-            raise ValueError(
-                f"mo_t_b must have shape {(norb, nob)}; got {self.mo_t_b.shape}."
-            )
+            raise ValueError(f"mo_t_b must have shape {(norb, nob)}; got {self.mo_t_b.shape}.")
         if self.mo_coeff_b.shape != (norb, norb):
             raise ValueError(
                 "mo_coeff_b must be the full beta orbital rotation with shape "

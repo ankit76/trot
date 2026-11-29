@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from trot import config
 
 config.configure_once()
@@ -47,12 +48,8 @@ def pt_cases():
 
 
 def test_project_first_order_energy_terms_matches_combined_energy_change():
-    components = jnp.asarray(
-        [0.23 - 0.07j, -1.8 + 0.4j, 0.31 - 0.2j], dtype=jnp.complex128
-    )
-    component_delta = jnp.asarray(
-        [0.17 + 0.11j, -0.09 + 0.05j], dtype=jnp.complex128
-    )
+    components = jnp.asarray([0.23 - 0.07j, -1.8 + 0.4j, 0.31 - 0.2j], dtype=jnp.complex128)
+    component_delta = jnp.asarray([0.17 + 0.11j, -0.09 + 0.05j], dtype=jnp.complex128)
     shifted = components.at[1:].add(component_delta)
 
     expected = combine_first_order_energy(0.6, shifted) - combine_first_order_energy(
@@ -124,7 +121,7 @@ def test_dense_pt2_components_and_full_rank_modes_match(pt_cases: PtCases, n_mod
 def test_half_green_thouless_kernels_match_full_green_oracle(
     pt_cases: PtCases,
     n_mode_chunks: int,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = pt_cases
     ctx = build_ptccsd_thouless_mode_meas_ctx(
@@ -170,14 +167,12 @@ def test_half_green_thouless_kernels_match_full_green_oracle(
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_half_green_thouless_kernels_match_full_oracle_in_complex_gauge(
     pt_cases: PtCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     """Exercise the identities without assuming the occupied block of C is I."""
 
     case = pt_cases
-    occupied_gauge = jnp.asarray(
-        [[1.1 + 0.2j, -0.1 + 0.05j], [0.08 - 0.04j, 0.9 - 0.15j]]
-    )
+    occupied_gauge = jnp.asarray([[1.1 + 0.2j, -0.1 + 0.05j], [0.08 - 0.04j, 0.9 - 0.15j]])
     trial = PtccsdThoulessModeTrial(
         mo_t=case.mode_thouless.mo_t @ occupied_gauge,
         eigenvalues=case.mode_thouless.eigenvalues,
@@ -229,7 +224,7 @@ def test_half_green_thouless_kernels_match_full_oracle_in_complex_gauge(
 @pytest.mark.parametrize("mixed_precision", [False, True])
 def test_thouless_connected_residual_decomposition_matches_components(
     pt_cases: PtCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
     mixed_precision: bool,
 ):
     case = pt_cases
@@ -309,7 +304,7 @@ def test_thouless_connected_residual_decomposition_matches_components(
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_thouless_residual_index_head_and_pair_kernels_are_exact(
     pt_cases: PtCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = pt_cases
     ctx = build_ptccsd_thouless_mode_meas_ctx(
@@ -463,13 +458,11 @@ def test_ptccsd_sampled_tail_is_unbiased_for_complex_block_numerator(
         axis=(0, 1),
     )
     real_variance = jnp.sum(
-        joint_prob[:, :, None]
-        * (jnp.real(importance_values) - jnp.real(tail_mean)) ** 2,
+        joint_prob[:, :, None] * (jnp.real(importance_values) - jnp.real(tail_mean)) ** 2,
         axis=(0, 1),
     )
     imag_variance = jnp.sum(
-        joint_prob[:, :, None]
-        * (jnp.imag(importance_values) - jnp.imag(tail_mean)) ** 2,
+        joint_prob[:, :, None] * (jnp.imag(importance_values) - jnp.imag(tail_mean)) ** 2,
         axis=(0, 1),
     )
     key_walker, key_chol = jax.random.split(rng_key)
@@ -497,9 +490,7 @@ def test_ptccsd_sampled_tail_is_unbiased_for_complex_block_numerator(
     )
     normalized_difference = half_difference / result.weight
     theta_mean = result.numerator[0] / result.weight
-    expected_noise = normalized_difference[1] + (
-        1.0 - theta_mean
-    ) * normalized_difference[0]
+    expected_noise = normalized_difference[1] + (1.0 - theta_mean) * normalized_difference[0]
     real_tolerance = 8.0 * jnp.sqrt(real_variance / sampling.pair_sample_size) + 1.0e-10
     imag_tolerance = 8.0 * jnp.sqrt(imag_variance / sampling.pair_sample_size) + 1.0e-10
 
@@ -560,9 +551,7 @@ def test_ptccsd_head_rms_uses_real_phase_projected_walker_scores(pt_cases: PtCas
         all_terms[:, ctx.chol_head_indices, 1]
         + (1.0 - theta_reference) * all_terms[:, ctx.chol_head_indices, 0]
     )
-    projected_head = jnp.real(
-        normalized_weights[:, None] * effective_head
-    )
+    projected_head = jnp.real(normalized_weights[:, None] * effective_head)
     head_scores = jnp.sqrt(jnp.sum(projected_head**2, axis=1))
     abs_prob = jnp.abs(candidate_weights) / jnp.sum(jnp.abs(candidate_weights))
     guided_prob = head_scores / jnp.sum(head_scores)
@@ -595,7 +584,7 @@ def test_mode_meas_factories_expose_guide_kernels(pt_cases: PtCases):
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_ptccsd_thouless_mixed_precision_matches_cisd_accuracy_policy(
     pt_cases: PtCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = pt_cases
     mixed_trial = PtccsdThoulessModeTrial(

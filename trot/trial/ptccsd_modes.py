@@ -70,9 +70,7 @@ def _validate_modes(
     if not 0 < rank <= pair_dim:
         raise ValueError(f"mode rank must lie in [1, {pair_dim}], got {rank}.")
     if modes.shape != (rank, nocc, nvir):
-        raise ValueError(
-            f"modes must have shape {(rank, nocc, nvir)}, got {modes.shape}."
-        )
+        raise ValueError(f"modes must have shape {(rank, nocc, nvir)}, got {modes.shape}.")
 
 
 @tree_util.register_pytree_node_class
@@ -102,9 +100,7 @@ class PtccsdThoulessModeTrial:
         nvir = int(self.modes.shape[2])
         norb = nocc + nvir + self.nvir_t_outer
         if self.mo_t.shape[0] != norb:
-            raise ValueError(
-                f"mo_t must have shape {(norb, nocc)}, got {self.mo_t.shape}."
-            )
+            raise ValueError(f"mo_t must have shape {(norb, nocc)}, got {self.mo_t.shape}.")
         _validate_modes(self.eigenvalues, self.modes, nocc=nocc, nvir=nvir)
 
     @property
@@ -208,10 +204,7 @@ def _det_overlap_and_green_occ_thouless_r(
     overlap_mat = trial_data.mo_t.conj().T @ walker
     half_green = jnp.linalg.solve(overlap_mat.T, walker.T)
     nocc = trial_data.nocc
-    green_occ = (
-        trial_data.mo_t.conj()[:nocc, :]
-        @ half_green[:, nocc : nocc + trial_data.nvir]
-    )
+    green_occ = trial_data.mo_t.conj()[:nocc, :] @ half_green[:, nocc : nocc + trial_data.nvir]
     return jnp.linalg.det(overlap_mat) ** 2, green_occ
 
 

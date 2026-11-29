@@ -69,7 +69,7 @@ class BlockSampleWriter:
     ) -> None:
         if self.path is None:
             return
-        arrays = {
+        arrays: dict[str, Any] = {
             name: np.asarray(value)
             for name, value in {
                 **self.metadata,
@@ -85,8 +85,11 @@ class BlockSampleWriter:
         temporary: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="wb", dir=self.path.parent, prefix=f".{self.path.name}.",
-                suffix=".tmp", delete=False,
+                mode="wb",
+                dir=self.path.parent,
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
             ) as stream:
                 temporary = Path(stream.name)
                 np.savez(stream, **arrays)

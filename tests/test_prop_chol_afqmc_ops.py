@@ -45,9 +45,14 @@ def test_build_prop_ctx_shapes_and_nfields():
     assert ctx.h0_prop.shape == ()
 
 
-@pytest.mark.parametrize("basis,spin_resolved", [
-    ("restricted", False), ("restricted", True), ("generalized", False),
-])
+@pytest.mark.parametrize(
+    "basis,spin_resolved",
+    [
+        ("restricted", False),
+        ("restricted", True),
+        ("generalized", False),
+    ],
+)
 @pytest.mark.parametrize("complex_inputs", [False, True])
 @pytest.mark.parametrize("n_fields", [0, 7])
 def test_mean_field_setup_matches_dense_reference(basis, spin_resolved, complex_inputs, n_fields):
@@ -64,13 +69,15 @@ def test_mean_field_setup_matches_dense_reference(basis, spin_resolved, complex_
     rdm1 = densities if spin_resolved else dm
     shifts = 1j * np.array([np.trace(matrix @ dm) for matrix in chol])
     normal_ordering = sum((matrix @ matrix for matrix in chol), np.zeros((4, 4))) / 2
-    potential = sum((weight * matrix for weight, matrix in zip((1j * shifts).real, chol)),
-                    np.zeros((4, 4)))
+    potential = sum(
+        (weight * matrix for weight, matrix in zip((1j * shifts).real, chol)), np.zeros((4, 4))
+    )
 
     actual_shifts = _mf_shifts(ham, jnp.asarray(rdm1))
     np.testing.assert_allclose(actual_shifts, shifts, rtol=2e-12, atol=2e-12)
-    np.testing.assert_allclose(_get_h1_eff(ham, actual_shifts), h1 - normal_ordering - potential,
-                               rtol=2e-12, atol=2e-12)
+    np.testing.assert_allclose(
+        _get_h1_eff(ham, actual_shifts), h1 - normal_ordering - potential, rtol=2e-12, atol=2e-12
+    )
 
 
 @pytest.mark.parametrize("n_fields", [0, 1, 256, 257, 513])
@@ -124,9 +131,7 @@ def test_packed_cholesky_reconstructs_full_vhs(chol_dtype, complex_dtype, rtol):
     ham = _make_small_ham(norb=norb, n_fields=n_fields, seed=17)
     dm = jnp.zeros((norb, norb), dtype=jnp.float64)
     field = jax.random.normal(jax.random.PRNGKey(31), (n_fields,), dtype=jnp.float64)
-    field = field + 1.0j * jax.random.normal(
-        jax.random.PRNGKey(32), (n_fields,), dtype=jnp.float64
-    )
+    field = field + 1.0j * jax.random.normal(jax.random.PRNGKey(32), (n_fields,), dtype=jnp.float64)
 
     full_ctx = _build_prop_ctx(
         ham,
@@ -172,13 +177,11 @@ def test_packed_and_full_trotter_actions_match():
     norb, nocc, n_fields = 5, 2, 7
     ham = _make_small_ham(norb=norb, n_fields=n_fields, seed=23)
     dm = jnp.zeros((norb, norb), dtype=jnp.float64)
-    walker = jax.random.normal(
-        jax.random.PRNGKey(41), (norb, nocc), dtype=jnp.float64
-    ).astype(jnp.complex128)
-    field = jax.random.normal(jax.random.PRNGKey(42), (n_fields,), dtype=jnp.float64)
-    field = field + 1.0j * jax.random.normal(
-        jax.random.PRNGKey(43), (n_fields,), dtype=jnp.float64
+    walker = jax.random.normal(jax.random.PRNGKey(41), (norb, nocc), dtype=jnp.float64).astype(
+        jnp.complex128
     )
+    field = jax.random.normal(jax.random.PRNGKey(42), (n_fields,), dtype=jnp.float64)
+    field = field + 1.0j * jax.random.normal(jax.random.PRNGKey(43), (n_fields,), dtype=jnp.float64)
 
     full_ctx = _build_prop_ctx(ham, dm, 0.005, packed_cholesky=False)
     packed_ctx = _build_prop_ctx(ham, dm, 0.005, packed_cholesky=True)

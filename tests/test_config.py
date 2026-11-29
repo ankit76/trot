@@ -1,4 +1,5 @@
 """Check runtime configuration without running AFQMC or requiring GPUs."""
+
 import builtins
 import os
 from pathlib import Path
@@ -109,7 +110,12 @@ def test_gpu_failure_defaults_preserve_launcher_flags(monkeypatch, flags, timeou
 def test_gpu_failure_defaults_installed_before_jax_import(monkeypatch, use_gpu, detected_gpu):
     from trot import config
 
-    for name in ("XLA_FLAGS", "JAX_PLATFORM_NAME", "JAX_ENABLE_X64", "XLA_PYTHON_CLIENT_MEM_FRACTION"):
+    for name in (
+        "XLA_FLAGS",
+        "JAX_PLATFORM_NAME",
+        "JAX_ENABLE_X64",
+        "XLA_PYTHON_CLIENT_MEM_FRACTION",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
     monkeypatch.setattr(config, "sys", SimpleNamespace(modules={}))

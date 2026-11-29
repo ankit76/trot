@@ -305,7 +305,9 @@ def _k_quadratic_batched_realimag(
 def _apply_doubles(trial, green_occ, cfg, *, low_memory=False):
     if isinstance(trial, CisdKTrial):
         return _k_apply_realimag(
-            trial.k, green_occ, real_dtype=cfg.mixed_real_dtype,
+            trial.k,
+            green_occ,
+            real_dtype=cfg.mixed_real_dtype,
             complex_dtype=cfg.mixed_complex_dtype,
         )
     apply = _force_bias_ci2g_low if low_memory else _force_bias_ci2g_high_realimag
@@ -451,11 +453,15 @@ def energy_kernel_rw_rh(
         cfg = meas_ctx.cfg
         if isinstance(trial_data, CisdKTrial):
             e2_2_3 = _k_quadratic_batched_realimag(
-                trial_data.k, glgp, real_dtype=cfg.mixed_real_dtype_testing,
+                trial_data.k,
+                glgp,
+                real_dtype=cfg.mixed_real_dtype_testing,
                 complex_dtype=cfg.mixed_complex_dtype_testing,
             )
         else:
-            dtype = cfg.mixed_real_dtype if cfg.memory_mode == "low" else cfg.mixed_real_dtype_testing
+            dtype = (
+                cfg.mixed_real_dtype if cfg.memory_mode == "low" else cfg.mixed_real_dtype_testing
+            )
             direct, exchange = _energy_l2ci2_batched_realimag(glgp, trial_data.ci2.astype(dtype))
             e2_2_3 = 2 * direct.sum() - exchange.sum()
 
@@ -465,6 +471,7 @@ def energy_kernel_rw_rh(
 
     factors = (ham_data.chol, meas_ctx.rot_chol, meas_ctx.lci1)
     if meas_ctx.cfg.memory_mode == "low":
+
         def accumulate(carry, factors_i):
             return carry + two_body(*(x[None] for x in factors_i)), None
 

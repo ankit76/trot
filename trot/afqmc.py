@@ -307,9 +307,13 @@ class Afqmc:
                     f"discarded_norm_fraction={metadata['discarded_norm_fraction']:.3e}"
                 )
         if self.setup_fn is setup_job:
-            print(f" guide_pair_sampling = {job.meas_ops.block_energy is not None and measure_guide}")
+            print(
+                f" guide_pair_sampling = {job.meas_ops.block_energy is not None and measure_guide}"
+            )
             if job.estimator is not None:
-                print(f" estimator_pair_sampling = {job.estimator.ops.block_components is not None}")
+                print(
+                    f" estimator_pair_sampling = {job.estimator.ops.block_components is not None}"
+                )
         self._dump_params(params)
 
     def _source_key(self) -> tuple:
@@ -329,7 +333,10 @@ class Afqmc:
     def _key(self) -> tuple:
         return (
             self._source_key(),
-            self.guide, self.estimator, self.compression, self.pair_sampling,
+            self.guide,
+            self.estimator,
+            self.compression,
+            self.pair_sampling,
             self.guide_modes or (self.cisd_workflow.modes if self.cisd_workflow else None),
             self.estimator_modes,
         )
@@ -338,8 +345,11 @@ class Afqmc:
         return _mode_options(
             self.guide if self.setup_fn is setup_job else "custom",
             self.estimator if self.setup_fn is setup_job else "guide",
-            self.guide_modes, self.estimator_modes, self.cisd_workflow,
-            self.compression, self.pair_sampling,
+            self.guide_modes,
+            self.estimator_modes,
+            self.cisd_workflow,
+            self.compression,
+            self.pair_sampling,
         )
 
     def _mode_selections(self, source):
@@ -388,7 +398,9 @@ class Afqmc:
         elif (self._obj is None and self.cache is not None) or (
             self.cache is None and isinstance(self._obj, (str, Path))
         ):
-            staged = load_staged(self.cache or self._obj, **selections)
+            source = self.cache if self.cache is not None else self._obj
+            assert isinstance(source, (str, Path))
+            staged = load_staged(source, **selections)
         elif self.cache is None and isinstance(self._obj, StagedInputs):
             staged = staging._prepare_stage_modes(
                 self._obj, **selections, verbose=self.verbose, persist=False
@@ -447,11 +459,7 @@ class Afqmc:
         modes = self._mode_selections(source)["guide_modes"]
         if modes is None:
             raise ValueError("prepare_cisd_trial_cache requires a CISD guide mode selection.")
-        cache_path = (
-            Path(path).expanduser().resolve()
-            if path is not None
-            else self.cache
-        )
+        cache_path = Path(path).expanduser().resolve() if path is not None else self.cache
         if cache_path is None:
             raise ValueError(
                 "prepare_cisd_trial_cache requires a path argument or Afqmc(cache=...)."

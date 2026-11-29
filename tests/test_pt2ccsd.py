@@ -165,7 +165,7 @@ def test_pt2ccsd_energy_matches_reference(h8_system, seed, tmp_path):
             ("e0", result.trial_block_e0s),
             ("e1", result.trial_block_e1s),
         ):
-            np.testing.assert_array_equal(saved[key], values[-params.n_blocks:])
+            np.testing.assert_array_equal(saved[key], values[-params.n_blocks :])
 
     print(f"seed={seed}  E={e_mean:.6f}  err={e_err:.6f}  ref={e_ref:.6f} +/- {err_ref:.6f}")
 

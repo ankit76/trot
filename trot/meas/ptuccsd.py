@@ -78,9 +78,7 @@ def build_meas_ctx(
     guide_ctx=None,
 ) -> PtuccsdMeasCtx:
     if ham_data.basis != "restricted":
-        raise ValueError(
-            "PT2-UCCSD Thouless measurements require a restricted-basis Hamiltonian."
-        )
+        raise ValueError("PT2-UCCSD Thouless measurements require a restricted-basis Hamiltonian.")
     cfg = replace(cfg, chol_mesh=cholesky_model_mesh(ham_data.chol))
     cb = trial_data.mo_coeff_b
     cbh = cb.conj().T
@@ -106,8 +104,8 @@ def _green_blocks(
     walker: tuple[jax.Array, jax.Array],
     trial_data: PtuccsdTrial,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    _, _, green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = (
-        _half_green_blocks(walker, trial_data)
+    _, _, green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b = _half_green_blocks(
+        walker, trial_data
     )
     return green_a, green_b, green_occ_a, green_occ_b, greenp_a, greenp_b
 
@@ -268,19 +266,14 @@ def _energy_components_uw_rh_full(
     gl1_a = jnp.einsum("pr,gqr->gpq", green_a, chol_a, optimize="optimal")
     gl1_b = jnp.einsum("pr,gqr->gpq", green_b, chol_b, optimize="optimal")
     e2_0_2 = -0.5 * (
-        jnp.sum(gl1_a * jnp.swapaxes(gl1_a, -1, -2))
-        + jnp.sum(gl1_b * jnp.swapaxes(gl1_b, -1, -2))
+        jnp.sum(gl1_a * jnp.swapaxes(gl1_a, -1, -2)) + jnp.sum(gl1_b * jnp.swapaxes(gl1_b, -1, -2))
     )
     e2_0 = e2_0_1 + e2_0_2
     electronic_0 = e1_0 + e2_0
 
     e2_2_1 = e2_0 * theta2
-    lt2g_a = _chol_contract(
-        chol_a, 8.0 * t2_green_a + 2.0 * t2_green_ab_a, cfg
-    )
-    lt2g_b = _chol_contract(
-        chol_b, 8.0 * t2_green_b + 2.0 * t2_green_ab_b, cfg
-    )
+    lt2g_a = _chol_contract(chol_a, 8.0 * t2_green_a + 2.0 * t2_green_ab_a, cfg)
+    lt2g_b = _chol_contract(chol_b, 8.0 * t2_green_b + 2.0 * t2_green_ab_b, cfg)
     e2_2_2_1 = -0.5 * ((lt2g_a + lt2g_b) @ lg)
     combo2_a = 8.0 * t2_green_a + 2.0 * t2_green_ab_a
     combo2_b = 8.0 * t2_green_b + 2.0 * t2_green_ab_b
@@ -290,22 +283,18 @@ def _energy_components_uw_rh_full(
         chol_a_i, chol_b_i = x
         gl_a_i = jnp.einsum("pr,rq->pq", green_a, chol_a_i, optimize="optimal")
         gl_b_i = jnp.einsum("pr,rq->pq", green_b, chol_b_i, optimize="optimal")
-        lt2_green_a_i = jnp.einsum(
-            "pi,ji->pj", chol_a_i, combo2_a, optimize="optimal"
-        )
-        lt2_green_b_i = jnp.einsum(
-            "pi,ji->pj", chol_b_i, combo2_b, optimize="optimal"
-        )
+        lt2_green_a_i = jnp.einsum("pi,ji->pj", chol_a_i, combo2_a, optimize="optimal")
+        lt2_green_b_i = jnp.einsum("pi,ji->pj", chol_b_i, combo2_b, optimize="optimal")
         e222_acc += 0.5 * (
             jnp.einsum("pi,pi->", gl_a_i, lt2_green_a_i, optimize="optimal")
             + jnp.einsum("pi,pi->", gl_b_i, lt2_green_b_i, optimize="optimal")
         )
-        glgp_a_i = jnp.einsum(
-            "pi,it->pt", gl_a_i[:noa, :], greenp_a, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
-        glgp_b_i = jnp.einsum(
-            "pi,it->pt", gl_b_i[:nob, :], greenp_b, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
+        glgp_a_i = jnp.einsum("pi,it->pt", gl_a_i[:noa, :], greenp_a, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
+        )
+        glgp_b_i = jnp.einsum("pi,it->pt", gl_b_i[:nob, :], greenp_b, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
+        )
         l2t2_a = 0.5 * jnp.einsum(
             "pt,qu,ptqu->",
             glgp_a_i,
@@ -336,9 +325,7 @@ def _energy_components_uw_rh_full(
     # Hamiltonian and walkers are double precision but mixed precision is on.
     zero_e222 = jnp.zeros_like(e2_2_2_1)
     zero_e23 = jnp.array(0.0, dtype=cfg.mixed_complex_dtype_testing)
-    (e2_2_2_2, e2_2_3), _ = jax.lax.scan(
-        scan_over_chol, (zero_e222, zero_e23), (chol_a, chol_b)
-    )
+    (e2_2_2_2, e2_2_3), _ = jax.lax.scan(scan_over_chol, (zero_e222, zero_e23), (chol_a, chol_b))
     e2_2 = e2_2_1 + e2_2_2_1 + e2_2_2_2 + e2_2_3
 
     h_t = e1_2 + e2_2
@@ -426,8 +413,7 @@ def _energy_components_uw_rh(
     lg1_b = contract_half_rotated(rot_chol_b, half_green_b, exchange=True)
     e2_0 = 0.5 * (lg @ lg)
     e2_0 -= 0.5 * (
-        jnp.sum(lg1_a * jnp.swapaxes(lg1_a, -1, -2))
-        + jnp.sum(lg1_b * jnp.swapaxes(lg1_b, -1, -2))
+        jnp.sum(lg1_a * jnp.swapaxes(lg1_a, -1, -2)) + jnp.sum(lg1_b * jnp.swapaxes(lg1_b, -1, -2))
     )
     electronic_0 = e1_0 + e2_0
 
@@ -440,12 +426,8 @@ def _energy_components_uw_rh(
     # These factors must be cast before the large batched contractions. Leaving
     # either at its input float64/complex128 dtype silently promotes the full
     # walker--Cholesky intermediate back to complex128.
-    reference_occ_a = trial_data.mo_t_a.conj()[:noa, :].astype(
-        cfg.mixed_complex_dtype
-    )
-    reference_occ_b = trial_data.mo_t_b.conj()[:nob, :].astype(
-        cfg.mixed_complex_dtype
-    )
+    reference_occ_a = trial_data.mo_t_a.conj()[:noa, :].astype(cfg.mixed_complex_dtype)
+    reference_occ_b = trial_data.mo_t_b.conj()[:nob, :].astype(cfg.mixed_complex_dtype)
     greenp_a_mixed = greenp_a.astype(cfg.mixed_complex_dtype)
     greenp_b_mixed = greenp_b.astype(cfg.mixed_complex_dtype)
     combo2_a_mixed = combo2_a.astype(cfg.mixed_complex_dtype)
@@ -471,36 +453,44 @@ def _energy_components_uw_rh(
             + jnp.einsum("gpi,gpi->", gl_half_b, lcombo_b, optimize="optimal")
         )
 
-        gl_occ_a = jnp.einsum(
-            "ij,gjq->giq", reference_occ_a, gl_half_a, optimize="optimal"
+        gl_occ_a = jnp.einsum("ij,gjq->giq", reference_occ_a, gl_half_a, optimize="optimal")
+        gl_occ_b = jnp.einsum("ij,gjq->giq", reference_occ_b, gl_half_b, optimize="optimal")
+        glgp_a = jnp.einsum("gpi,it->gpt", gl_occ_a, greenp_a_mixed, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
         )
-        gl_occ_b = jnp.einsum(
-            "ij,gjq->giq", reference_occ_b, gl_half_b, optimize="optimal"
+        glgp_b = jnp.einsum("gpi,it->gpt", gl_occ_b, greenp_b_mixed, optimize="optimal").astype(
+            cfg.mixed_complex_dtype_testing
         )
-        glgp_a = jnp.einsum(
-            "gpi,it->gpt", gl_occ_a, greenp_a_mixed, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
-        glgp_b = jnp.einsum(
-            "gpi,it->gpt", gl_occ_b, greenp_b_mixed, optimize="optimal"
-        ).astype(cfg.mixed_complex_dtype_testing)
-        l2t2_a = 0.5 * jnp.sum(apply_doubles(
-            t2aa,
-            glgp_a,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_a, axis=(-2, -1))
-        l2t2_b = 0.5 * jnp.sum(apply_doubles(
-            t2bb,
-            glgp_b,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_b, axis=(-2, -1))
-        l2t2_ab = jnp.sum(apply_doubles(
-            t2ab,
-            glgp_a,
-            dtype=cfg.mixed_real_dtype_testing,
-            low_memory=cfg.memory_mode == "low",
-        ) * glgp_b, axis=(-2, -1))
+        l2t2_a = 0.5 * jnp.sum(
+            apply_doubles(
+                t2aa,
+                glgp_a,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_a,
+            axis=(-2, -1),
+        )
+        l2t2_b = 0.5 * jnp.sum(
+            apply_doubles(
+                t2bb,
+                glgp_b,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_b,
+            axis=(-2, -1),
+        )
+        l2t2_ab = jnp.sum(
+            apply_doubles(
+                t2ab,
+                glgp_a,
+                dtype=cfg.mixed_real_dtype_testing,
+                low_memory=cfg.memory_mode == "low",
+            )
+            * glgp_b,
+            axis=(-2, -1),
+        )
         e2_2_3 = jnp.sum(l2t2_a + l2t2_b + l2t2_ab)
         return e2_2_2_2, e2_2_3
 
@@ -523,7 +513,9 @@ def _energy_components_uw_rh(
         def accumulate(index, carry):
             batches = tuple(
                 jax.lax.dynamic_slice_in_dim(
-                    flat, index * batch_size * row_size, batch_size * row_size,
+                    flat,
+                    index * batch_size * row_size,
+                    batch_size * row_size,
                 ).reshape((batch_size,) + tensor.shape[1:])
                 for flat, row_size, tensor in zip(flat_tensors, row_sizes, chol_tensors)
             )
@@ -539,8 +531,10 @@ def _energy_components_uw_rh(
             # Pad only the final partial batch, never the full Hamiltonian.
             padding = ((0, batch_size - remainder), (0, 0), (0, 0))
             batches = tuple(
-                jnp.pad(flat[nfull * batch_size * row_size :].reshape(
-                    (remainder,) + tensor.shape[1:]), padding)
+                jnp.pad(
+                    flat[nfull * batch_size * row_size :].reshape((remainder,) + tensor.shape[1:]),
+                    padding,
+                )
                 for flat, row_size, tensor in zip(flat_tensors, row_sizes, chol_tensors)
             )
             tail = contract_doubles(*jax.lax.optimization_barrier(batches))
@@ -569,9 +563,7 @@ def components_rw_rh(
     trial_data: PtuccsdTrial,
 ) -> jax.Array:
     noa, nob = trial_data.nocc
-    return components_uw_rh(
-        (walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx, trial_data
-    )
+    return components_uw_rh((walker[:, :noa], walker[:, :nob]), ham_data, meas_ctx, trial_data)
 
 
 def energy_kernel_uw_rh(
@@ -580,9 +572,7 @@ def energy_kernel_uw_rh(
     meas_ctx: PtuccsdMeasCtx,
     trial_data: PtuccsdTrial,
 ) -> jax.Array:
-    components = components_uw_rh(
-        walker, ham_data, meas_ctx, trial_data
-    )
+    components = components_uw_rh(walker, ham_data, meas_ctx, trial_data)
     return combine_first_order_energy(ham_data.h0, components)
 
 
@@ -592,9 +582,7 @@ def energy_kernel_rw_rh(
     meas_ctx: PtuccsdMeasCtx,
     trial_data: PtuccsdTrial,
 ) -> jax.Array:
-    components = components_rw_rh(
-        walker, ham_data, meas_ctx, trial_data
-    )
+    components = components_rw_rh(walker, ham_data, meas_ctx, trial_data)
     return combine_first_order_energy(ham_data.h0, components)
 
 
@@ -633,13 +621,9 @@ def make_ptuccsd_estimator_ops(
         components=components,
         combine_energy=combine_first_order_energy,
         component_names=("theta", "electronic_0", "h_t"),
-        build_estimator_ctx=lambda ham_data, trial_data: build_meas_ctx(
-            ham_data, trial_data, cfg
-        ),
+        build_estimator_ctx=lambda ham_data, trial_data: build_meas_ctx(ham_data, trial_data, cfg),
         build_estimator_ctx_from_guide=lambda ham_data, trial_data, guide_data, guide_ctx: (
-            build_meas_ctx(
-                ham_data, trial_data, cfg, guide_data=guide_data, guide_ctx=guide_ctx
-            )
+            build_meas_ctx(ham_data, trial_data, cfg, guide_data=guide_data, guide_ctx=guide_ctx)
         ),
     )
 

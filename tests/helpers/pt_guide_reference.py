@@ -10,7 +10,7 @@ def exponential_overlap(walker, trial):
     bra = trial.mo_t.conj().T
     overlap = bra @ walker
     green = bra.T @ jnp.linalg.solve(overlap.T, walker.T)
-    ov = green[:trial.nocc, trial.nocc:]
+    ov = green[: trial.nocc, trial.nocc :]
     direct = jnp.einsum("iajb,ia,jb->", trial.t2, ov, ov)
     exchange = jnp.einsum("iajb,ib,ja->", trial.t2, ov, ov)
     return jnp.linalg.det(overlap) ** 2 * jnp.exp(2 * direct - exchange)

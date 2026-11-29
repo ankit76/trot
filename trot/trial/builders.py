@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import h5py
 import jax.numpy as jnp
@@ -16,6 +16,7 @@ from ..cisd_workflow import (
     CisdPairSamplingConfig,
     CisdWorkflowConfig,
     _CcOptions,
+    _ModeRequests,
     _cisd_mode_ops,
     _make_pair_sampling_configs,
     _prepare_from_trial,
@@ -41,13 +42,18 @@ def _supports_dense_k(sys: System, trial: TrialInput) -> bool:
     # Checking its source dtypes avoids materializing doubles just for dispatch.
     data = trial.data.connected if isinstance(trial.data, CcAmplitudes) else trial.data
     return all(
-        not np.iscomplexobj(value) for name, value in data.items()
+        not np.iscomplexobj(value)
+        for name, value in data.items()
         if name.startswith(("ci", "t1", "t2", "mo_coeff"))
     )
 
 
 def _make_trial_bundle(
-    sys: System, tr: TrialInput, mixed_precision: bool, *, dense_k: bool = True,
+    sys: System,
+    tr: TrialInput,
+    mixed_precision: bool,
+    *,
+    dense_k: bool = True,
 ) -> tuple[Any, Any, Any]:
     """Build matching trial data, propagation operations and measurements."""
     data = tr.data
@@ -169,16 +175,21 @@ class Guide:
 
 
 def _mode_options(
-    guide, estimator, guide_modes, estimator_modes, cisd_workflow,
-    compression=None, pair_sampling=None,
-):
+    guide,
+    estimator,
+    guide_modes,
+    estimator_modes,
+    cisd_workflow,
+    compression=None,
+    pair_sampling=None,
+) -> _ModeRequests:
     if cisd_workflow is not None:
         if guide_modes is not None:
             raise ValueError("Choose guide_modes or the modes in cisd_workflow.")
         guide_modes = cisd_workflow.modes
         if guide is None and estimator is None and estimator_modes is None:
             estimator = "guide"
-    return dict(
+    return _ModeRequests(
         guide="custom" if isinstance(guide, Guide) else guide,
         guide_modes=guide_modes,
         estimator_modes=estimator_modes,
@@ -196,9 +207,10 @@ def _guide_bundle(staged, sys, kind, mixed_precision, workflow, *, overrides=Non
         bundle = make_cisd_runtime_bundle(
             sys, staged, mixed_precision=mixed_precision, workflow=workflow
         )
-        return Guide(
-            bundle.trial_data, bundle.trial_ops, bundle.meas_ops, trial.kind, sys
-        ), bundle.staged
+        return (
+            Guide(bundle.trial_data, bundle.trial_ops, bundle.meas_ops, trial.kind, sys),
+            bundle.staged,
+        )
 
     if kind != "hf":
         trial = staged.raw_trial()
@@ -257,11 +269,12 @@ def _role_inputs(source, kind, modes, walker_kind, norb_frozen_core):
             trial = source.trial if prepared is not None or kind == "hf" else source.raw_trial()
         else:
             with h5py.File(Path(source).expanduser(), "r") as handle:
-                ham = handle["ham"]
+                ham = cast(h5py.Group, handle["ham"])
+                na, nb = np.asarray(ham["nelec"])
                 sys = System(
-                    int(ham.attrs["norb"]),
-                    tuple(map(int, ham["nelec"][:])),
-                    walker_kind or str(ham.attrs["basis"]),
+                    int(np.asarray(ham.attrs["norb"]).item()),
+                    (int(na), int(nb)),
+                    walker_kind or cast(WalkerKind, str(ham.attrs["basis"])),
                 )
                 trial, _ = _read_trial(
                     handle["trial"], prepared=prepared, orbitals_only=kind == "hf"
@@ -304,8 +317,11 @@ def make_guide(
     Pass pair_sampling=False to evaluate that energy deterministically.
     """
     policy = _CcOptions.resolve(
-        _saved_cc_options(source), guide=kind, compression=compression,
-        pair_sampling=pair_sampling, guide_modes=modes,
+        _saved_cc_options(source),
+        guide=kind,
+        compression=compression,
+        pair_sampling=pair_sampling,
+        guide_modes=modes,
     )
     modes = policy.selections(kind, "guide")["guide_modes"]
     sys, trial, prepared, n_chol = _role_inputs(source, kind, modes, walker_kind, norb_frozen_core)
@@ -313,6 +329,7 @@ def make_guide(
     if prepared is None:
         ops = _make_trial_bundle(sys, trial, mixed_precision)
     else:
+        assert modes is not None
         workflow = CisdWorkflowConfig(
             modes=modes, pair_sampling=CisdPairSamplingConfig() if policy.sample else None
         )
@@ -345,8 +362,10 @@ def _pt_estimator(sys, source, prepared, mixed_precision, *, sample, n_chol):
                 data, sys, mixed_precision=mixed_precision
             )
             ops = make_ptuccsd_mode_estimator_ops(
-                sys, mixed_precision=mixed_precision,
-                component_sampling=sampling, component_tuning=tuning,
+                sys,
+                mixed_precision=mixed_precision,
+                component_sampling=sampling,
+                component_tuning=tuning,
             )
     else:
         core, outer = int(data.get("nocc_t_core", 0)), int(data.get("nvir_t_outer", 0))
@@ -377,8 +396,10 @@ def _pt_estimator(sys, source, prepared, mixed_precision, *, sample, n_chol):
                 )
             trial = make_ptccsd_thouless_mode_trial_data(data, mixed_precision=mixed_precision)
             ops = make_ptccsd_thouless_mode_estimator_ops(
-                sys, mixed_precision=mixed_precision,
-                component_sampling=sampling, component_tuning=tuning,
+                sys,
+                mixed_precision=mixed_precision,
+                component_sampling=sampling,
+                component_tuning=tuning,
             )
     return Estimator(trial, replace(ops, use_for_population_control=True), "ptccsd", sys)
 
@@ -401,8 +422,11 @@ def make_estimator(
     """
     mode_kind = "cisd" if kind == "ucisd" else kind
     policy = _CcOptions.resolve(
-        _saved_cc_options(source), estimator=mode_kind, compression=compression,
-        pair_sampling=pair_sampling, estimator_modes=modes,
+        _saved_cc_options(source),
+        estimator=mode_kind,
+        compression=compression,
+        pair_sampling=pair_sampling,
+        estimator_modes=modes,
     )
     modes = policy.selections("hf", mode_kind)["estimator_modes"]
     if kind != "ptccsd":

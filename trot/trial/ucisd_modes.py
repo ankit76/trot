@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Mapping, Literal
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +12,12 @@ from jax import tree_util
 
 from ..core.ops import TrialOps
 from ..core.system import System
-from .ucisd import _UcisdSpace, _restricted_overlap, combined_pair_vector as combined_pair_vector, get_rdm1
+from .ucisd import (
+    _UcisdSpace,
+    _restricted_overlap,
+    combined_pair_vector as combined_pair_vector,
+    get_rdm1,
+)
 from .mode_factorization import (
     DENSE_EIGH_DRIVER,
     dense_symmetric_eigh,
@@ -160,9 +165,7 @@ def factorize_ucisd_k_modes(
     aa, ab, bb, pair_dims = _validate_ucisd_blocks(ci2aa, ci2ab, ci2bb)
     combined_dim = int(sum(pair_dims))
     if not 0 <= minimum_rank <= combined_dim:
-        raise ValueError(
-            f"minimum_rank must lie in [0, {combined_dim}], got {minimum_rank}."
-        )
+        raise ValueError(f"minimum_rank must lie in [0, {combined_dim}], got {minimum_rank}.")
     full_norm_sq = (
         float(np.vdot(aa, aa).real)
         + 2.0 * float(np.vdot(ab, ab).real)
@@ -184,9 +187,7 @@ def factorize_ucisd_k_modes(
             )
         selected_solver = (
             "dense"
-            if exact_selection
-            or minimum_rank == combined_dim
-            or dense_resource_safe
+            if exact_selection or minimum_rank == combined_dim or dense_resource_safe
             else "lanczos"
         )
     else:
@@ -202,17 +203,12 @@ def factorize_ucisd_k_modes(
             f"minimum_rank={minimum_rank}"
         )
         if solver == "auto":
-            print(
-                "[modes] dense auto-selection resource estimate: "
-                f"{dense_memory_message}"
-            )
+            print("[modes] dense auto-selection resource estimate: " f"{dense_memory_message}")
             if dense_max_dim is not None:
                 print("[modes] dense_max_dim is deprecated and ignored by solver='auto'.")
 
     if selected_solver == "lanczos" and (
-        threshold == 0.0
-        or discarded_norm_target == 0.0
-        or minimum_rank == combined_dim
+        threshold == 0.0 or discarded_norm_target == 0.0 or minimum_rank == combined_dim
     ):
         raise ValueError(
             "an exact or full-rank selection requires the dense solver because a "
@@ -234,9 +230,7 @@ def factorize_ucisd_k_modes(
                 f"diagonalizing with DSY{DENSE_EIGH_DRIVER.upper()}..."
             )
         try:
-            eigenvalues, eigenvectors = dense_symmetric_eigh(
-                _dense_kernel(aa, ab, bb)
-            )
+            eigenvalues, eigenvectors = dense_symmetric_eigh(_dense_kernel(aa, ab, bb))
         except MemoryError:
             can_retry_lanczos = (
                 solver == "auto"
@@ -249,10 +243,7 @@ def factorize_ucisd_k_modes(
                 raise
             selected_solver = "lanczos"
             if verbose:
-                print(
-                    "[modes] dense diagonalization raised MemoryError; "
-                    "retrying with Lanczos"
-                )
+                print("[modes] dense diagonalization raised MemoryError; " "retrying with Lanczos")
     if selected_solver == "lanczos":
         from scipy.sparse.linalg import LinearOperator, eigsh
 
@@ -281,8 +272,8 @@ def factorize_ucisd_k_modes(
 
         operator = LinearOperator(
             shape=(combined_dim, combined_dim),
-            matvec=matvec,
-            matmat=matmat,
+            matvec=matvec,  # pyright: ignore[reportCallIssue]  # LinearOperator factory keyword.
+            matmat=matmat,  # pyright: ignore[reportCallIssue]  # LinearOperator factory keyword.
             dtype=np.dtype(np.float64),
         )
         requested_rank = min(max(lanczos_initial_rank, minimum_rank), combined_dim - 1)
@@ -295,7 +286,7 @@ def factorize_ucisd_k_modes(
                 operator,
                 k=requested_rank,
                 which="LM",
-                tol=lanczos_tol,
+                tol=lanczos_tol,  # pyright: ignore[reportArgumentType]  # SciPy accepts float tolerances.
                 maxiter=lanczos_maxiter,
                 v0=v0,
             )
@@ -303,8 +294,7 @@ def factorize_ucisd_k_modes(
                 np.count_nonzero(np.abs(eigenvalues) > threshold) < requested_rank
             )
             retained_norm_satisfied = required_retained_norm_sq is None or (
-                float(np.vdot(eigenvalues, eigenvalues).real)
-                >= required_retained_norm_sq
+                float(np.vdot(eigenvalues, eigenvalues).real) >= required_retained_norm_sq
             )
             if threshold_satisfied and retained_norm_satisfied:
                 break
@@ -539,7 +529,7 @@ def overlap_r(walker: jax.Array, trial_data: UcisdModeTrial) -> jax.Array:
 
 
 def make_ucisd_mode_trial_data(
-    data: dict,
+    data: Mapping[str, Any],
     sys: System,
     *,
     mixed_precision: bool = True,

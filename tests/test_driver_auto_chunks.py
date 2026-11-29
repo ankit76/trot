@@ -80,7 +80,7 @@ def _select(
         trial_ops=None,  # type: ignore[arg-type]
         meas_ops=None,  # type: ignore[arg-type]
         prop_ops=None,  # type: ignore[arg-type]
-        state=state,
+        state=state,  # pyright: ignore[reportArgumentType]  # Compiler test double.
         ham_data=None,
         trial_data=None,
         meas_ctx=None,

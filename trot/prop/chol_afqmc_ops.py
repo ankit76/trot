@@ -119,8 +119,11 @@ def _resolve_packed_cholesky(chol, *, dtype, packed_cholesky):
         packed_cholesky is None and np.dtype(dtype) == np.dtype(np.float32)
     )
     packed = requested and np.issubdtype(chol.dtype, np.floating)
-    print(f"[setup] VHS Cholesky storage: {'packed upper triangle' if packed else 'full'} "
-          f"| dtype={np.dtype(dtype).name}", flush=True)
+    print(
+        f"[setup] VHS Cholesky storage: {'packed upper triangle' if packed else 'full'} "
+        f"| dtype={np.dtype(dtype).name}",
+        flush=True,
+    )
     return packed
 
 
@@ -202,12 +205,11 @@ def _sum_chol_squares(
     if chol.shape[0] == 0:
         return jnp.zeros(chol.shape[1:], dtype=chol.dtype)
     if mesh is not None:
+
         def local_sum(block):
             return lax.psum(_sum_chol_squares_local(block, batch_size), "model")
 
-        return jax.shard_map(
-            local_sum, mesh=mesh, in_specs=P("model"), out_specs=P()
-        )(chol)
+        return jax.shard_map(local_sum, mesh=mesh, in_specs=P("model"), out_specs=P())(chol)
     return _sum_chol_squares_local(chol, batch_size)
 
 
@@ -236,9 +238,7 @@ def _sum_chol_squares_local(chol: jax.Array, batch_size: int) -> jax.Array:
 def _get_h1_eff(ham_data: HamChol, mf: jax.Array) -> jax.Array:
     match ham_data.basis:
         case "restricted" | "generalized":
-            v0m = 0.5 * _sum_chol_squares(
-                ham_data.chol, mesh=cholesky_model_mesh(ham_data.chol)
-            )
+            v0m = 0.5 * _sum_chol_squares(ham_data.chol, mesh=cholesky_model_mesh(ham_data.chol))
             mf_r = (1.0j * mf).real
             v1m = _weighted_chol_sum(mf_r, ham_data.chol)
             h1_eff = ham_data.h1 - v0m - v1m
@@ -256,7 +256,9 @@ def _build_prop_ctx(
     packed_cholesky: bool | None = None,
 ) -> CholAfqmcCtx:
     packed_cholesky = _resolve_packed_cholesky(
-        ham_data.chol, dtype=chol_flat_precision, packed_cholesky=packed_cholesky,
+        ham_data.chol,
+        dtype=chol_flat_precision,
+        packed_cholesky=packed_cholesky,
     )
     dt_a = jnp.array(dt)
     sqrt_dt = jnp.sqrt(dt_a)

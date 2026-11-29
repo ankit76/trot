@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from trot import config
 
 config.configure_once(use_gpu=False)
@@ -298,7 +299,7 @@ def test_full_rank_mode_trial_matches_dense_exponential_overlap(trial_cases: Tri
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_full_rank_mode_force_bias_matches_dense_open_shell(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = trial_cases
     cfg = PtuccsdModeMeasCfg(
@@ -333,9 +334,7 @@ def test_half_green_overlap_and_force_bias_match_full_green_in_complex_gauge(
             [-0.01 + 0.02j, 0.04 + 0.01j, 1.08 + 0.06j],
         ]
     )
-    gauge_b = jnp.asarray(
-        [[1.07 + 0.09j, -0.03 + 0.02j], [0.04 - 0.01j, 0.91 - 0.07j]]
-    )
+    gauge_b = jnp.asarray([[1.07 + 0.09j, -0.03 + 0.02j], [0.04 - 0.01j, 0.91 - 0.07j]])
     trial = PtuccsdThoulessModeTrial(
         mo_t_a=case.mode.mo_t_a @ gauge_a,
         mo_t_b=case.mode.mo_t_b @ gauge_b,
@@ -387,7 +386,7 @@ def test_half_green_overlap_and_force_bias_match_full_green_in_complex_gauge(
 @pytest.mark.parametrize("n_mode_chunks", [1, 3, 7])
 def test_full_rank_mode_components_and_energy_match_dense_open_shell(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
     n_mode_chunks: int,
 ):
     case = trial_cases
@@ -458,7 +457,7 @@ def test_full_rank_mode_components_and_energy_match_dense_open_shell(
 @pytest.mark.parametrize("n_mode_chunks", [1, 3])
 def test_ucc_cholesky_residual_sum_matches_previous_deterministic_kernel(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
     n_mode_chunks: int,
 ):
     case = trial_cases
@@ -524,7 +523,7 @@ def test_ucc_cholesky_residual_sum_matches_previous_deterministic_kernel(
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_ucc_restricted_walker_batched_and_indexed_residuals_match_full_table(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = trial_cases
     cfg = PtuccsdModeMeasCfg(
@@ -665,9 +664,7 @@ def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
         all_terms[:, ctx.chol_head_indices, 1]
         + (1.0 - theta_reference) * all_terms[:, ctx.chol_head_indices, 0]
     )
-    projected_head = jnp.real(
-        normalized_weights[:, None] * effective_head
-    )
+    projected_head = jnp.real(normalized_weights[:, None] * effective_head)
     head_scores = jnp.sqrt(jnp.sum(projected_head**2, axis=1))
     abs_prob = jnp.abs(candidate_weights) / jnp.sum(jnp.abs(candidate_weights))
     guided_prob = head_scores / jnp.sum(head_scores)
@@ -687,13 +684,11 @@ def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
         axis=(0, 1),
     )
     real_variance = jnp.sum(
-        joint_prob[:, :, None]
-        * (jnp.real(importance_values) - jnp.real(tail_mean)) ** 2,
+        joint_prob[:, :, None] * (jnp.real(importance_values) - jnp.real(tail_mean)) ** 2,
         axis=(0, 1),
     )
     imag_variance = jnp.sum(
-        joint_prob[:, :, None]
-        * (jnp.imag(importance_values) - jnp.imag(tail_mean)) ** 2,
+        joint_prob[:, :, None] * (jnp.imag(importance_values) - jnp.imag(tail_mean)) ** 2,
         axis=(0, 1),
     )
     real_tolerance = 8.0 * jnp.sqrt(real_variance / sampling.pair_sample_size) + 1.0e-10
@@ -751,9 +746,7 @@ def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
     )
     normalized_difference = half_difference / result.weight
     theta_mean = result.numerator[0] / result.weight
-    expected_noise = normalized_difference[1] + (
-        1.0 - theta_mean
-    ) * normalized_difference[0]
+    expected_noise = normalized_difference[1] + (1.0 - theta_mean) * normalized_difference[0]
     np.testing.assert_allclose(
         result.diagnostics["pt_component_sampling_noise_real"],
         jnp.real(expected_noise),
@@ -771,7 +764,7 @@ def test_ucc_sampled_tail_uses_real_projected_walker_proposal(
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_truncated_mode_components_match_reconstructed_dense_kernel(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = trial_cases
     trial = PtuccsdThoulessModeTrial(
@@ -841,7 +834,7 @@ def test_mode_force_bias_mixed_precision_matches_dense_accuracy_policy(
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
 def test_mode_energy_mixed_precision_matches_dense_accuracy_policy(
     trial_cases: TrialCases,
-    memory_mode: str,
+    memory_mode: Literal["high", "low"],
 ):
     case = trial_cases
     sys = System(case.mode.norb, case.mode.nocc, walker_kind="restricted")
@@ -932,12 +925,8 @@ def test_mode_trial_runs_a_restricted_open_shell_afqmc_smoke_calculation():
         solver="dense",
     )
     trial = PtuccsdThoulessModeTrial(
-        mo_t_a=jnp.asarray(
-            np.vstack([np.eye(noa), 0.03 * rng.standard_normal((nva, noa))])
-        ),
-        mo_t_b=jnp.asarray(
-            np.vstack([np.eye(nob), 0.03 * rng.standard_normal((nvb, nob))])
-        ),
+        mo_t_a=jnp.asarray(np.vstack([np.eye(noa), 0.03 * rng.standard_normal((nva, noa))])),
+        mo_t_b=jnp.asarray(np.vstack([np.eye(nob), 0.03 * rng.standard_normal((nvb, nob))])),
         mo_coeff_b=jnp.eye(norb),
         eigenvalues=jnp.asarray(factorization.eigenvalues),
         modes=jnp.asarray(factorization.modes, dtype=jnp.float32),
@@ -1022,9 +1011,9 @@ def test_positive_threshold_retains_expected_combined_modes(trial_cases: TrialCa
     )
     expected_values, expected_vectors = np.linalg.eigh(case.kernel)
     order = np.argsort(np.abs(expected_values))[::-1][:4]
-    expected_kernel = (
-        expected_vectors[:, order] * expected_values[order]
-    ) @ expected_vectors[:, order].T
+    expected_kernel = (expected_vectors[:, order] * expected_values[order]) @ expected_vectors[
+        :, order
+    ].T
     actual_kernel = (factorization.modes.T * factorization.eigenvalues) @ factorization.modes
 
     assert factorization.rank == 4

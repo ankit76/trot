@@ -6,7 +6,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Union
+from typing import Any, Literal, Mapping, TypedDict, Union, cast
 
 import h5py
 import numpy as np
@@ -14,7 +14,6 @@ import numpy as np
 from .core.system import System
 from .cc_amplitudes import connected_amplitudes
 from .staging import StagedInputs, TrialInput, dump, load_trial
-
 
 ModeSolver = Literal["auto", "dense", "lanczos"]
 
@@ -42,9 +41,7 @@ class CcModeConfig:
             object.__setattr__(self, "discarded_norm_target", 0.0)
         if self.threshold is not None and self.threshold < 0.0:
             raise ValueError("CISD mode threshold must be nonnegative.")
-        if self.discarded_norm_target is not None and not (
-            0.0 <= self.discarded_norm_target < 1.0
-        ):
+        if self.discarded_norm_target is not None and not (0.0 <= self.discarded_norm_target < 1.0):
             raise ValueError("discarded_norm_target must lie in [0, 1).")
         if self.minimum_rank < 0:
             raise ValueError("minimum_rank must be nonnegative.")
@@ -77,6 +74,18 @@ class CcModeConfig:
 CisdModeConfig = CcModeConfig  # Original CISD workflow API.
 
 
+class _ModeSelections(TypedDict):
+    guide: str | None
+    estimator: str
+    guide_modes: CcModeConfig | None
+    estimator_modes: CcModeConfig | None
+
+
+class _ModeRequests(_ModeSelections):
+    compression: float | None
+    pair_sampling: bool | None
+
+
 @dataclass(frozen=True)
 class _CcOptions:
     """Run defaults explicitly chosen when staging a CC source."""
@@ -88,8 +97,15 @@ class _CcOptions:
 
     @classmethod
     def resolve(
-        cls, saved, *, guide=None, estimator="ptccsd", compression=None,
-        pair_sampling=None, guide_modes=None, estimator_modes=None,
+        cls,
+        saved,
+        *,
+        guide=None,
+        estimator="ptccsd",
+        compression=None,
+        pair_sampling=None,
+        guide_modes=None,
+        estimator_modes=None,
     ):
         if guide_modes is not None and guide not in (None, "cisd", "ucisd"):
             raise ValueError("guide_modes requires a named CISD guide.")
@@ -122,11 +138,11 @@ class _CcOptions:
     def sample(self) -> bool:
         return self.pair_sampling if self.pair_sampling is not None else bool(self.compression)
 
-    def selections(self, guide, estimator):
+    def selections(self, guide: str | None, estimator: str) -> _ModeSelections:
         common = None
         if self.compression or self.sample:
             common = CcModeConfig(discarded_norm_target=self.compression or 0.0)
-        return dict(
+        return _ModeSelections(
             guide=guide,
             guide_modes=(self.guide_modes or common) if guide in (None, "cisd", "ucisd") else None,
             estimator=estimator,
@@ -243,7 +259,7 @@ class CisdWorkflowConfig:
 class PreparedCisdModes:
     trial_kind: Literal["cisd", "ucisd"]
     cache_key: str
-    data: dict[str, np.ndarray]
+    data: Mapping[str, np.ndarray]
     metadata: dict[str, Any]
 
 
@@ -295,7 +311,7 @@ def _prepare_from_trial(
             "nocc_t_core": np.asarray(raw.get("nocc_t_core", 0), dtype=np.int64),
             "nvir_t_outer": np.asarray(raw.get("nvir_t_outer", 0), dtype=np.int64),
         }
-        metadata = {"pair_dimension": int(np.size(singles))}
+        metadata: dict[str, Any] = {"pair_dimension": int(np.size(singles))}
         representation = "ptccsd_modes" if connected else "cisd_modes"
     else:
         from .trial.ucisd_modes import factorize_ucisd_k_modes
@@ -380,9 +396,9 @@ def load_cached_cisd_modes(
         group_path = _derived_group_path(key)
         if group_path not in handle:
             return None
-        group = handle[group_path]
+        group = cast(h5py.Group, handle[group_path])
         metadata = json.loads(_h5_string(group.attrs["metadata_json"]))
-        data_group = group["data"]
+        data_group = cast(h5py.Group, group["data"])
         data = {name: np.asarray(data_group[name]) for name in data_group.keys()}
     return PreparedCisdModes(
         trial_kind=kind,  # type: ignore[arg-type]
@@ -413,7 +429,7 @@ def _store_prepared_modes(
                 return
     temporary_name = f"__tmp_{prepared.cache_key}_{uuid.uuid4().hex}"
     with h5py.File(path, "r+") as handle:
-        trial_group = handle["trial"]
+        trial_group = cast(h5py.Group, handle["trial"])
         stored_kind = _h5_string(trial_group.attrs["kind"]).lower()
         if stored_kind != prepared.trial_kind:
             raise ValueError(
@@ -435,12 +451,13 @@ def _store_prepared_modes(
 def _prepare_selections(
     source, selections, *, cache=None, persist=False, overwrite=False, verbose=False
 ):
-    staged = source if isinstance(source, StagedInputs) else None
-    if staged is None:
+    if not isinstance(source, StagedInputs):
+        staged = None
         path = Path(source).expanduser().resolve()
         if cache is not None and Path(cache).expanduser().resolve() != path:
             raise ValueError("cache must match the source archive.")
     else:
+        staged = source
         path = staged.source_path if cache is None else Path(cache).expanduser().resolve()
         if persist and path is not None and not path.exists():
             dump(staged, path)
@@ -456,7 +473,10 @@ def _prepare_selections(
             modes = staged.prepared_modes.get(key)
             meta = staged.meta.get("trial_representation", {})
             if modes is None and "modes" in staged.trial.data and meta.get("cache_key") == key:
-                modes = PreparedCisdModes(staged.trial.kind, key, staged.trial.data, meta)
+                kind = staged.trial.kind
+                if kind not in ("cisd", "ucisd"):
+                    raise ValueError(f"Unsupported cached mode trial {kind!r}.")
+                modes = PreparedCisdModes(kind, key, staged.trial.data, meta)
         if modes is not None and not persist:
             prepared[method, config] = modes
             continue
@@ -467,7 +487,11 @@ def _prepare_selections(
                 continue
         if modes is None:
             if raw is None:
-                raw = load_trial(path) if staged is None else staged.raw_trial()
+                if staged is None:
+                    assert path is not None
+                    raw = load_trial(path)
+                else:
+                    raw = staged.raw_trial()
             modes = _prepare_from_trial(raw, config, method=method, verbose=verbose)
         if persist and path is not None:
             _store_prepared_modes(path, modes, overwrite=overwrite)
@@ -537,7 +561,7 @@ def _make_pair_sampling_configs(
     if config is None or (n_chol is not None and n_chol <= 1):
         return None, None
 
-    common = dict(
+    common: dict[str, Any] = dict(
         tail_probability_uniform_mix=config.tail_probability_uniform_mix,
         track_half_sample_diagnostic=True,
         walker_guide_policy="head_rms",
@@ -547,19 +571,23 @@ def _make_pair_sampling_configs(
         common["guard_head_deviations"] = True
     if trial_kind == "cisd":
         from .meas.cisd_modes import (
-            CisdModePairSamplingCfg as Sampling, CisdModePairTuningCfg as Tuning,
+            CisdModePairSamplingCfg as Sampling,
+            CisdModePairTuningCfg as Tuning,
         )
     elif trial_kind == "ucisd":
         from .meas.ucisd_modes import (
-            UcisdModePairSamplingCfg as Sampling, UcisdModePairTuningCfg as Tuning,
+            UcisdModePairSamplingCfg as Sampling,
+            UcisdModePairTuningCfg as Tuning,
         )
     elif trial_kind == "ptccsd":
         from .meas.ptccsd_modes import (
-            PtccsdModePairSamplingCfg as Sampling, PtccsdModePairTuningCfg as Tuning,
+            PtccsdModePairSamplingCfg as Sampling,
+            PtccsdModePairTuningCfg as Tuning,
         )
     elif trial_kind == "ptuccsd":
         from .meas.ptuccsd_modes import (
-            PtuccsdModePairSamplingCfg as Sampling, PtuccsdModePairTuningCfg as Tuning,
+            PtuccsdModePairSamplingCfg as Sampling,
+            PtuccsdModePairTuningCfg as Tuning,
         )
     else:
         raise ValueError(f"Unsupported pair-sampling trial kind {trial_kind!r}.")

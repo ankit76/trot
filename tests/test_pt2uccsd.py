@@ -1,3 +1,4 @@
+from typing import Literal
 from functools import partial
 
 from trot import config
@@ -39,7 +40,7 @@ from trot.trial.ptuccsd import (
 from trot.trial.ucisd_modes import UcisdModeTrial, make_ucisd_mode_trial_ops
 
 
-def _double_cfg(memory_mode: str = "high") -> PtuccsdMeasCfg:
+def _double_cfg(memory_mode: Literal["high", "low"] = "high") -> PtuccsdMeasCfg:
     return PtuccsdMeasCfg(
         memory_mode=memory_mode,
         mixed_real_dtype=jnp.float64,
@@ -60,10 +61,7 @@ def _same_spin_tensor(
 ) -> np.ndarray:
     raw = rng.standard_normal((nocc, nvir, nocc, nvir))
     return 0.25 * (
-        raw
-        - raw.transpose(2, 1, 0, 3)
-        - raw.transpose(0, 3, 2, 1)
-        + raw.transpose(2, 3, 0, 1)
+        raw - raw.transpose(2, 1, 0, 3) - raw.transpose(0, 3, 2, 1) + raw.transpose(2, 3, 0, 1)
     )
 
 
@@ -110,9 +108,7 @@ def test_ptuccsd_restricted_limit_matches_pt2ccsd_dense_kernels():
         mixed_complex_dtype_testing=jnp.complex128,
     )
     restricted_ctx = build_pt2ccsd_meas_ctx(ham, restricted_trial, restricted_cfg)
-    unrestricted_ctx = build_meas_ctx(
-        ham, unrestricted_trial, _double_cfg()
-    )
+    unrestricted_ctx = build_meas_ctx(ham, unrestricted_trial, _double_cfg())
 
     expected_components = pt2ccsd_components(
         jnp.asarray(walker), ham, restricted_ctx, restricted_trial
@@ -138,9 +134,7 @@ def test_restricted_wrapper_preserves_spin_resolved_ucc_trial():
     rng = np.random.default_rng(2411)
     norb, noa, nob = 5, 2, 1
     nva, nvb = norb - noa, norb - nob
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.15 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.15 * rng.standard_normal((norb, norb)))
     mo_t_a = np.vstack([np.eye(noa), 0.08 * rng.standard_normal((nva, noa))])
     mo_t_b = np.vstack([np.eye(nob), 0.08 * rng.standard_normal((nvb, nob))])
     trial = PtuccsdTrial(
@@ -159,7 +153,9 @@ def test_restricted_wrapper_preserves_spin_resolved_ucc_trial():
     walker_r = jnp.asarray(walker)
     walker_u = (walker_r[:, :noa], walker_r[:, :nob])
 
-    np.testing.assert_allclose(reference_overlap_r(walker_r, trial), reference_overlap_u(walker_u, trial))
+    np.testing.assert_allclose(
+        reference_overlap_r(walker_r, trial), reference_overlap_u(walker_u, trial)
+    )
     np.testing.assert_allclose(
         components_rw_rh(walker_r, ham, ctx, trial),
         components_uw_rh(walker_u, ham, ctx, trial),
@@ -174,16 +170,10 @@ def test_ptuccsd_high_and_low_memory_match_full_green_oracle_open_shell():
     rng = np.random.default_rng(2413)
     norb, noa, nob = 6, 3, 2
     nva, nvb = norb - noa, norb - nob
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.12 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.12 * rng.standard_normal((norb, norb)))
     trial = PtuccsdTrial(
-        mo_t_a=jnp.asarray(
-            np.vstack([np.eye(noa), 0.07 * rng.standard_normal((nva, noa))])
-        ),
-        mo_t_b=jnp.asarray(
-            np.vstack([np.eye(nob), 0.07 * rng.standard_normal((nvb, nob))])
-        ),
+        mo_t_a=jnp.asarray(np.vstack([np.eye(noa), 0.07 * rng.standard_normal((nva, noa))])),
+        mo_t_b=jnp.asarray(np.vstack([np.eye(nob), 0.07 * rng.standard_normal((nvb, nob))])),
         mo_coeff_b=jnp.asarray(beta_rotation),
         t2aa=jnp.asarray(0.02 * _same_spin_tensor(rng, noa, nva)),
         t2ab=jnp.asarray(0.02 * rng.standard_normal((noa, nva, nob, nvb))),
@@ -209,7 +199,9 @@ def test_ptuccsd_high_and_low_memory_match_full_green_oracle_open_shell():
     np.testing.assert_allclose(restricted_high, full_components, rtol=3.0e-11, atol=3.0e-11)
     np.testing.assert_allclose(restricted_low, full_components, rtol=3.0e-11, atol=3.0e-11)
 
-    full_energy = ham.h0 + full_components[1] + full_components[2] - full_components[0] * full_components[1]
+    full_energy = (
+        ham.h0 + full_components[1] + full_components[2] - full_components[0] * full_components[1]
+    )
     np.testing.assert_allclose(
         energy_kernel_uw_rh(walker_u, ham, high_ctx, trial),
         full_energy,
@@ -228,16 +220,10 @@ def test_open_shell_restricted_components_compile_with_mixed_precision():
     rng = np.random.default_rng(2417)
     norb, noa, nob = 5, 2, 1
     nva, nvb = norb - noa, norb - nob
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.15 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.15 * rng.standard_normal((norb, norb)))
     trial = PtuccsdTrial(
-        mo_t_a=jnp.asarray(
-            np.vstack([np.eye(noa), 0.08 * rng.standard_normal((nva, noa))])
-        ),
-        mo_t_b=jnp.asarray(
-            np.vstack([np.eye(nob), 0.08 * rng.standard_normal((nvb, nob))])
-        ),
+        mo_t_a=jnp.asarray(np.vstack([np.eye(noa), 0.08 * rng.standard_normal((nva, noa))])),
+        mo_t_b=jnp.asarray(np.vstack([np.eye(nob), 0.08 * rng.standard_normal((nvb, nob))])),
         mo_coeff_b=jnp.asarray(beta_rotation),
         t2aa=jnp.asarray(0.02 * _same_spin_tensor(rng, noa, nva)),
         t2ab=jnp.asarray(0.02 * rng.standard_normal((noa, nva, nob, nvb))),
@@ -270,20 +256,14 @@ def test_open_shell_restricted_components_compile_with_mixed_precision():
 
 
 @pytest.mark.parametrize("memory_mode", ["high", "low"])
-def test_ptuccsd_mixed_precision_matches_ucisd_accuracy_policy(memory_mode: str):
+def test_ptuccsd_mixed_precision_matches_ucisd_accuracy_policy(memory_mode: Literal["high", "low"]):
     rng = np.random.default_rng(2419)
     norb, noa, nob = 6, 3, 2
     nva, nvb = norb - noa, norb - nob
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.12 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.12 * rng.standard_normal((norb, norb)))
     trial = PtuccsdTrial(
-        mo_t_a=jnp.asarray(
-            np.vstack([np.eye(noa), 0.08 * rng.standard_normal((nva, noa))])
-        ),
-        mo_t_b=jnp.asarray(
-            np.vstack([np.eye(nob), 0.08 * rng.standard_normal((nvb, nob))])
-        ),
+        mo_t_a=jnp.asarray(np.vstack([np.eye(noa), 0.08 * rng.standard_normal((nva, noa))])),
+        mo_t_b=jnp.asarray(np.vstack([np.eye(nob), 0.08 * rng.standard_normal((nvb, nob))])),
         mo_coeff_b=jnp.asarray(beta_rotation),
         t2aa=jnp.asarray(0.02 * _same_spin_tensor(rng, noa, nva)),
         t2ab=jnp.asarray(0.02 * rng.standard_normal((noa, nva, nob, nvb))),
@@ -366,9 +346,7 @@ def test_ptuccsd_estimator_reweights_from_ucisd_mode_guide():
     rng = np.random.default_rng(2437)
     norb, noa, nob = 4, 2, 1
     nva, nvb = norb - noa, norb - nob
-    beta_rotation, _ = np.linalg.qr(
-        np.eye(norb) + 0.1 * rng.standard_normal((norb, norb))
-    )
+    beta_rotation, _ = np.linalg.qr(np.eye(norb) + 0.1 * rng.standard_normal((norb, norb)))
     pair_dim = noa * nva + nob * nvb
     guide = UcisdModeTrial(
         mo_coeff_a=jnp.eye(norb),
@@ -379,12 +357,8 @@ def test_ptuccsd_estimator_reweights_from_ucisd_mode_guide():
         modes=jnp.asarray(0.1 * rng.standard_normal((2, pair_dim))),
     )
     estimator = PtuccsdTrial(
-        mo_t_a=jnp.vstack(
-            [jnp.eye(noa), jnp.asarray(0.03 * rng.standard_normal((nva, noa)))]
-        ),
-        mo_t_b=jnp.vstack(
-            [jnp.eye(nob), jnp.asarray(0.03 * rng.standard_normal((nvb, nob)))]
-        ),
+        mo_t_a=jnp.vstack([jnp.eye(noa), jnp.asarray(0.03 * rng.standard_normal((nva, noa)))]),
+        mo_t_b=jnp.vstack([jnp.eye(nob), jnp.asarray(0.03 * rng.standard_normal((nvb, nob)))]),
         mo_coeff_b=jnp.asarray(beta_rotation),
         t2aa=jnp.asarray(0.02 * _same_spin_tensor(rng, noa, nva)),
         t2ab=jnp.asarray(0.02 * rng.standard_normal((noa, nva, nob, nvb))),
@@ -449,9 +423,7 @@ def test_ptuccsd_estimator_reweights_from_ucisd_mode_guide():
         )
     )(state)
 
-    guide_overlaps_new = jax.vmap(guide_ops.overlap, in_axes=(0, None))(
-        state_new.walkers, guide
-    )
+    guide_overlaps_new = jax.vmap(guide_ops.overlap, in_axes=(0, None))(state_new.walkers, guide)
     reference_overlaps = jax.vmap(estimator_ops.reference_overlap, in_axes=(0, None))(
         state_new.walkers, estimator
     )
