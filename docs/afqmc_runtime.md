@@ -194,8 +194,10 @@ and completed production blocks, and `sampling_complete`.
 | Legacy `run_mixed_qmc()` | `weights`, `t2`, `e0`, `e1`, `guide_energies`, `guide_weights` for `pt2ccsd_blocking` analysis |
 
 Snapshots contain raw production histories, including rejected samples.
-Equilibration and post-tuning settling precede the first saved block. For
-ordinary scalar energies, offline analysis can apply `reject_outliers`. For
+Equilibration and post-tuning settling precede the first saved block. To see
+the initial estimate, equilibration, settling, and retained production together,
+use `af.qmc_result.block_energies` and `af.qmc_result.block_weights`.
+For ordinary scalar energies, offline analysis can apply `reject_outliers`. For
 PT, apply the estimator's `combine_energy` to **weighted component means**.
 The per-block proxy energies alone do not reconstruct this nonlinear estimate.
 `guide_energy_label` identifies an independently measured guide energy or

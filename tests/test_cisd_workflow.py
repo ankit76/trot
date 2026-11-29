@@ -493,8 +493,14 @@ def test_guide_and_estimator_public_entry_points(tmp_path):
     assert af.qmc_result.block_observables["rdm1"].shape[0] == params.n_blocks
     assert energy == af.qmc_result.estimator_mean_energy
     assert af.qmc_result.estimator_block_components.shape == (params.n_blocks, 3)
-    assert af.qmc_result.block_energies is af.qmc_result.estimator_block_proxy_energies
-    assert af.qmc_result.block_weights is af.qmc_result.estimator_block_weights
+    production = slice(1 + params.n_eql_blocks, None)
+    kept = af.qmc_result.estimator_block_keep_mask
+    np.testing.assert_array_equal(
+        af.qmc_result.block_energies[production], af.qmc_result.estimator_block_proxy_energies[kept]
+    )
+    np.testing.assert_array_equal(
+        af.qmc_result.block_weights[production], af.qmc_result.estimator_block_weights[kept]
+    )
 
     hf = make_guide(staged, "hf", mixed_precision=False)
     cisd = make_estimator(staged, "cisd", mixed_precision=False)

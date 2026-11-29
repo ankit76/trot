@@ -303,8 +303,10 @@ class MixedEstimatorQmcResult(NamedTuple):
     series used for population control. When
     ``EstimatorOps.use_for_population_control`` is enabled, that series is the
     combined estimator energy rather than a separately evaluated guide energy.
-    Projected-estimator block arrays are always raw. The proxy energies and
-    keep mask record the robust cleanup used for the reported estimator result.
+    As in QmcResult, block_energies and block_weights contain the initial
+    estimate, equilibration, any post-tuning settling, and retained production
+    blocks. The estimator_block_* arrays preserve every raw production block
+    and the cleanup mask used for the reported projected estimate.
     """
 
     guide_mean_energy: float
@@ -327,6 +329,7 @@ class MixedEstimatorQmcResult(NamedTuple):
     observable_means: dict[str, jax.Array]
     observable_stderrs: dict[str, jax.Array]
     guide_energy_label: str = "Guide"
+    block_history: tuple[jax.Array, jax.Array] | None = None
 
     @property
     def mean_energy(self) -> float:
@@ -338,17 +341,17 @@ class MixedEstimatorQmcResult(NamedTuple):
 
     @property
     def block_energies(self) -> jax.Array:
-        """Real projected energies evaluated separately for each raw production block.
-
-        For nonlinear estimators, mean_energy combines the weighted component
-        means over the blocks selected by estimator_block_keep_mask.
-        """
-        return self.estimator_block_proxy_energies
+        """Real per-block projected energies in trajectory order."""
+        if self.block_history is None:  # Results serialized before warm-up was retained.
+            return self.estimator_block_proxy_energies
+        return self.block_history[0]
 
     @property
     def block_weights(self) -> jax.Array:
-        """Projected-estimator denominators for the same raw production blocks."""
-        return self.estimator_block_weights
+        """Projected-estimator denominators corresponding to block_energies."""
+        if self.block_history is None:
+            return self.estimator_block_weights
+        return self.block_history[1]
 
 
 def _weighted_block_mean(values: jax.Array, weights: jax.Array) -> jax.Array:
@@ -387,7 +390,7 @@ def _initial_projected_estimator(
     estimator_data: Any,
     estimator_ops: EstimatorOps,
     estimator_ctx: Any,
-) -> tuple[float, float]:
+) -> tuple[float, complex]:
     """Evaluate the projected estimator on the representative initial walker.
 
     AFQMC initialization broadcasts one determinant across the walker
@@ -416,7 +419,7 @@ def _initial_projected_estimator(
 
     return (
         float(np.real(np.asarray(energy_0).reshape(()))),
-        float(np.real(np.asarray(estimator_weight_0).reshape(()))),
+        complex(np.asarray(estimator_weight_0).item()),
     )
 
 
@@ -1569,10 +1572,20 @@ def run_mixed_estimator_qmc(
         f"{float(jnp.real(state.e_estimate)):14.10f}  "
         f"{float(jnp.real(jnp.sum(state.weights))):12.6e}  "
         f"{estimator_energy_0:16.10f}  "
-        f"{estimator_weight_0:15.6e}  "
+        f"{estimator_weight_0.real:15.6e}  "
         f"{int(state.node_encounters):10d}  "
         f"{0.0:8.1f}"
     )
+    energy_history = [jnp.asarray([estimator_energy_0])]
+    weight_history = [jnp.asarray([estimator_weight_0])]
+
+    def advance_equilibration(state_i: PropState, n_blocks: int):
+        state_n, scalars = advance(state_i, n_blocks)
+        energies = estimator_ops.combine_energy(ham_data.h0, scalars["estimator_components"])
+        energy_history.append(jnp.real(energies).reshape(-1))
+        weight_history.append(scalars["estimator_weight"])
+        return state_n, scalars
+
     if params.n_eql_blocks > 0:
         equilibration_energy_chunks = []
         equilibration_weight_chunks = []
@@ -1581,7 +1594,7 @@ def run_mixed_estimator_qmc(
         equilibration_chunk = print_every if print_every > 0 else 1
         for start in range(0, params.n_eql_blocks, equilibration_chunk):
             n = min(equilibration_chunk, params.n_eql_blocks - start)
-            state, scalars_chunk = advance(state, n)
+            state, scalars_chunk = advance_equilibration(state, n)
             guide_energies_chunk = scalars_chunk["guide_energy"]
             guide_weights_chunk = scalars_chunk["guide_weight"]
             estimator_weights_chunk = scalars_chunk["estimator_weight"]
@@ -1667,7 +1680,7 @@ def run_mixed_estimator_qmc(
             for start in range(0, settling_blocks, settling_chunk):
                 n = min(settling_chunk, settling_blocks - start)
                 batch_started = time.perf_counter()
-                state, scalars_chunk = advance(state, n)
+                state, scalars_chunk = advance_equilibration(state, n)
                 guide_energy_chunk = _weighted_block_mean(
                     scalars_chunk["guide_energy"],
                     scalars_chunk["guide_weight"],
@@ -1725,7 +1738,7 @@ def run_mixed_estimator_qmc(
             for start in range(0, settling_blocks, settling_chunk):
                 n = min(settling_chunk, settling_blocks - start)
                 batch_started = time.perf_counter()
-                state, scalars_chunk = advance(state, n)
+                state, scalars_chunk = advance_equilibration(state, n)
                 guide_energy_chunk = _weighted_block_mean(
                     scalars_chunk["guide_energy"],
                     scalars_chunk["guide_weight"],
@@ -1751,6 +1764,7 @@ def run_mixed_estimator_qmc(
         h0=ham_data.h0,
         component_names=estimator_ops.component_names,
         guide_energy_label=shift_energy_label,
+        n_eql_blocks=equilibration_estimator_weights.shape[0],
         estimator_outlier_zeta=(
             np.nan if estimator_outlier_zeta is None else estimator_outlier_zeta
         ),
@@ -1928,9 +1942,10 @@ def run_mixed_estimator_qmc(
             f"with zeta={estimator_outlier_zeta:g} median-deviation cleanup."
         )
 
+    retained_weights = estimator_block_weights[estimator_block_keep_mask]
     estimator_error_analysis = _analyze_component_estimator_errors(
         ham_data.h0,
-        estimator_block_weights[estimator_block_keep_mask],
+        retained_weights,
         estimator_block_components[estimator_block_keep_mask],
         estimator_ops.combine_energy,
         error_method=params.error_method,
@@ -1969,6 +1984,8 @@ def run_mixed_estimator_qmc(
     obs_means, obs_stderrs = _observable_statistics(
         block_observables, guide_block_weights, guide_analysis.blocking.get("B_star")
     )
+    energy_history.append(jnp.asarray(estimator_block_proxy_energies[estimator_block_keep_mask]))
+    weight_history.append(retained_weights)
     return MixedEstimatorQmcResult(
         guide_energy_label=shift_energy_label,
         guide_mean_energy=guide_analysis.mean,
@@ -1983,6 +2000,7 @@ def run_mixed_estimator_qmc(
         estimator_block_components=estimator_block_components,
         estimator_block_proxy_energies=jnp.asarray(estimator_block_proxy_energies),
         estimator_block_keep_mask=jnp.asarray(estimator_block_keep_mask),
+        block_history=(jnp.concatenate(energy_history), jnp.concatenate(weight_history)),
         guide_block_diagnostics=guide_block_diagnostics,
         final_state=state,
         guide_analysis=guide_analysis,

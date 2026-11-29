@@ -448,6 +448,8 @@ def test_mixed_estimator_cleans_outlier_and_preserves_raw_blocks(tmp_path, error
     inputs = _driver_inputs(
         n_eql_blocks=0, error_method=error_method, mixed_block_fn=_outlier_mixed_block
     )
+    state = inputs["state"]
+    inputs["state"] = state._replace(overlaps=1j * state.overlaps)
     result = run_mixed_estimator_qmc(**inputs, sample_dir=tmp_path)
     analysis = result.estimator_analysis
     assert analysis["error_method"] == error_method
@@ -455,6 +457,13 @@ def test_mixed_estimator_cleans_outlier_and_preserves_raw_blocks(tmp_path, error
     assert not np.isclose(analysis["stderr_gamma"], analysis["stderr_blocking"])
 
     assert result.estimator_block_components.shape == (25, 2)
+    np.testing.assert_allclose(result.block_energies[0], 40.5)
+    np.testing.assert_allclose(result.block_weights[0], -8j)
+    keep = result.estimator_block_keep_mask
+    np.testing.assert_array_equal(
+        result.block_energies[1:], result.estimator_block_proxy_energies[keep]
+    )
+    np.testing.assert_array_equal(result.block_weights[1:], result.estimator_block_weights[keep])
     np.testing.assert_allclose(result.estimator_block_components[12], [1000.0, 2.0])
     np.testing.assert_allclose(result.estimator_block_proxy_energies[12], 2000.5)
     assert np.count_nonzero(result.estimator_block_keep_mask) == 24
@@ -562,9 +571,10 @@ def test_mixed_estimator_retuning_advance_uses_guide_scalar_contract():
     np.testing.assert_allclose(retune_calls[0][1], 4.0)
     # Equilibration, one calibration block, 2 settling, then production.
     assert result.final_state.node_encounters == params.n_eql_blocks + 1 + 2 + params.n_blocks
+    assert len(result.block_energies) == 1 + params.n_eql_blocks + 2 + params.n_blocks
 
 
-def test_mixed_estimator_component_retuning_rebuilds_with_new_context():
+def test_mixed_estimator_component_retuning_rebuilds_with_new_context(tmp_path):
     inputs = _driver_inputs(n_blocks=10, n_eql_blocks=2)
     params = inputs["params"]
     estimator_ops = inputs["estimator_ops"]
@@ -643,13 +653,28 @@ def test_mixed_estimator_component_retuning_rebuilds_with_new_context():
         block_components=block_components,
         retune_block_components=retune_components,
     )
-    result = run_mixed_estimator_qmc(**inputs)
+    result = run_mixed_estimator_qmc(**inputs, sample_dir=tmp_path)
 
     expected_components = np.asarray([128.0 / 11.0, 35.0 / 11.0]) + 2.0
     assert len(retune_calls) == 1
     assert retune_calls[0][0].shape == (params.n_eql_blocks, 2)
     assert retune_calls[0][1].shape == (params.n_eql_blocks,)
     assert retune_calls[0][2] == 0.0
+    expected_components_eql, expected_weights_eql, _ = retune_calls[0]
+    equilibration = slice(1, 1 + params.n_eql_blocks)
+    np.testing.assert_array_equal(result.block_weights[equilibration], expected_weights_eql)
+    np.testing.assert_allclose(
+        result.block_energies[equilibration],
+        _combine(inputs["ham_data"].h0, expected_components_eql),
+    )
+    # Settling and production both use the retuned estimator. Calibration is omitted.
+    assert len(result.block_energies) == 1 + params.n_eql_blocks + 1 + params.n_blocks
+    np.testing.assert_allclose(
+        result.block_energies[equilibration.stop :], result.estimator_mean_energy
+    )
+    with np.load(next(tmp_path.glob("samples_*.npz")), allow_pickle=False) as saved:
+        assert saved["n_eql_blocks"] == params.n_eql_blocks
+        np.testing.assert_array_equal(saved["weights"], result.estimator_block_weights)
     np.testing.assert_allclose(result.estimator_mean_components, expected_components)
     # Equilibration, one calibration block, 1 settling, then production.
     assert result.final_state.node_encounters == params.n_eql_blocks + 1 + 1 + params.n_blocks

@@ -27,9 +27,13 @@ cisd_energy = paired.qmc_result.guide_mean_energy
 In the paired calculation, both energies use the same walkers and the CISD
 energy controls the shift. The result labels it `"Guide"`. In a PT-only run,
 `guide_energy_label` is `"Shift"` and `guide_mean_energy` summarizes the shift
-energies. For either run, `block_energies` and `block_weights` give the real
-per-block PT estimates and complex estimator weights from production. The final
-PT energy combines the weighted component means over the blocks selected by
+energies. As with an HF or CISD energy measurement, `af.qmc_result.block_energies`
+and `block_weights` start with the initial value, followed by equilibration,
+any post-tuning settling, and the production blocks retained for analysis.
+For PT these are real per-block estimates and complex estimator weights.
+The reported PT energy combines the weighted component means over retained
+production blocks. To reanalyze all production blocks, use
+`estimator_block_components`, `estimator_block_weights`, and
 `estimator_block_keep_mask`. For the on-disk arrays, see
 [production samples](afqmc_runtime.md#production-samples-and-results).
 
