@@ -1,6 +1,7 @@
 """Small checks for additive FP notebook support; no production calculations."""
 
 from dataclasses import replace
+from functools import partial
 
 from trot import config
 
@@ -109,3 +110,23 @@ def test_standard_fp_local_energy_cutoff_is_preserved():
         )
         np.testing.assert_allclose(obs.scalars["energy"], expected)
         np.testing.assert_allclose(obs.scalars["weighted_abs_overlap"], 4.)
+
+
+def test_fp_cutoff_opt_out_keeps_large_energies_without_changing_walkers():
+    args = _dimer()
+    args["params"] = replace(args["params"], n_traj=2, n_blocks=1)
+    args["prop_ops"] = replace(args["prop_ops"], step=lambda state, **kwargs: state)
+    args["meas_ops"] = MeasOps(
+        overlap=args["trial_ops"].overlap,
+        kernels={k_energy: lambda w, h, ctx, trial: jnp.array(100.)},
+    )
+    clipped = run_qmc_fp(**args)
+    args["block_fn"] = partial(block_fp, clip_local_energy=False)
+    unclipped = run_qmc_fp(**args)
+    np.testing.assert_allclose(clipped.block_energies[:, 1:], 0.)
+    np.testing.assert_allclose(unclipped.block_energies[:, 1:], 100.)
+    np.testing.assert_array_equal(clipped.block_weights, unclipped.block_weights)
+    np.testing.assert_array_equal(
+        clipped.block_diagnostics["weighted_overlaps"],
+        unclipped.block_diagnostics["weighted_overlaps"],
+    )

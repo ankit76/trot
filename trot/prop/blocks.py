@@ -749,10 +749,9 @@ def block_fp(
     prop_ctx: Any,
     sr_fn: Callable = wk.stochastic_reconfiguration,
     observable_names: tuple[str, ...] = (),
+    clip_local_energy: bool = True,
 ) -> tuple[PropState, BlockObs]:
-    """
-    propagation + measurement
-    """
+    """Propagation and measurement; local-energy clipping is enabled by default."""
     assert params.n_prop_steps % params.n_qr_blocks == 0
 
     step_fp = lambda st: prop_ops.step(
@@ -792,11 +791,11 @@ def block_fp(
         state.walkers, ham_data, meas_ctx, trial_data
     )
 
-    thresh = jnp.sqrt(2.0 / jnp.asarray(params.dt))
-
-    ene0 = params.ene0
-    assert ene0 is not None
-    e_samples = jnp.where(jnp.abs(e_samples - ene0) > thresh, ene0, e_samples)
+    if clip_local_energy:
+        thresh = jnp.sqrt(2.0 / jnp.asarray(params.dt))
+        ene0 = params.ene0
+        assert ene0 is not None
+        e_samples = jnp.where(jnp.abs(e_samples - ene0) > thresh, ene0, e_samples)
     e_samples = jnp.array(e_samples)
 
     weights = state.weights
