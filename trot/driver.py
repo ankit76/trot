@@ -2499,10 +2499,18 @@ def run_qmc_fp(
 
     timer = params.dt * params.n_prop_steps * jnp.arange(params.n_blocks + 1)
     writer = BlockSampleWriter(
-        sample_dir, driver="fp", sys=sys, params=params, h0=ham_data.h0,
-        error_method=analysis_method, ene0=params.ene0, n_qr_blocks=params.n_qr_blocks,
-        n_trajectories_requested=params.n_traj, n_blocks_per_trajectory=params.n_blocks,
-        n_blocks_requested=params.n_blocks * params.n_traj, projection_times=timer,
+        sample_dir,
+        driver="fp",
+        sys=sys,
+        params=params,
+        h0=ham_data.h0,
+        error_method=analysis_method,
+        ene0=params.ene0,
+        n_qr_blocks=params.n_qr_blocks,
+        n_trajectories_requested=params.n_traj,
+        n_blocks_per_trajectory=params.n_blocks,
+        n_blocks_requested=params.n_blocks * params.n_traj,
+        projection_times=timer,
     )
     t0 = time.perf_counter()
 
@@ -2571,22 +2579,27 @@ def run_qmc_fp(
             block_w_all[: i + 1], axis=0
         )
         if error_method == "jackknife":
-            num = np.asarray(block_e_all[:i + 1] * block_w_all[:i + 1])
-            den = np.asarray(block_w_all[:i + 1])
-            err = jnp.asarray([
-                jackknife_ratios(num[:, j], den[:, j])[1] if i else np.nan
-                for j in range(params.n_blocks + 1)
-            ])
+            num = np.asarray(block_e_all[: i + 1] * block_w_all[: i + 1])
+            den = np.asarray(block_w_all[: i + 1])
+            err = jnp.asarray(
+                [
+                    jackknife_ratios(num[:, j], den[:, j])[1] if i else np.nan
+                    for j in range(params.n_blocks + 1)
+                ]
+            )
         elif i == 0:
             err = jnp.zeros_like(mean)
         else:
             err = jnp.std(block_e_all[: i + 1], axis=0) / jnp.sqrt(i)
 
         writer.write(
-            (i + 1) * params.n_blocks, sampling_complete=i + 1 == params.n_traj,
-            n_trajectories_completed=i + 1, block_energies=block_e_all[:i + 1],
-            block_weights=block_w_all[:i + 1], weighted_overlaps=weighted_overlaps[:i + 1],
-            absolute_overlaps=absolute_overlaps[:i + 1],
+            (i + 1) * params.n_blocks,
+            sampling_complete=i + 1 == params.n_traj,
+            n_trajectories_completed=i + 1,
+            block_energies=block_e_all[: i + 1],
+            block_weights=block_w_all[: i + 1],
+            weighted_overlaps=weighted_overlaps[: i + 1],
+            absolute_overlaps=absolute_overlaps[: i + 1],
         )
         for j in range(0, params.n_blocks + 1, chunk):
             print(
@@ -2627,7 +2640,8 @@ def run_qmc_fp(
         blocking_selection_reason="not_applicable",
         block_diagnostics={
             "projection_times": timer,
-            "phase_coherence": jnp.abs(weighted_overlaps.sum(axis=0)) / absolute_overlaps.sum(axis=0),
+            "phase_coherence": jnp.abs(weighted_overlaps.sum(axis=0))
+            / absolute_overlaps.sum(axis=0),
             "weighted_overlaps": weighted_overlaps,
             "absolute_overlaps": absolute_overlaps,
         },

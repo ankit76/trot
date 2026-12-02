@@ -807,7 +807,10 @@ def block_fp(
 
     obs = BlockObs(
         scalars={
-            "energy": e_block, "weight": w_sum, "overlap": ov, "abs_overlap": abs_ov,
+            "energy": e_block,
+            "weight": w_sum,
+            "overlap": ov,
+            "abs_overlap": abs_ov,
             "weighted_abs_overlap": jnp.sum(jnp.abs(weights * overlaps)),
         },
         observables={},
