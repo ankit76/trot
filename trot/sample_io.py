@@ -11,7 +11,7 @@ from uuid import uuid4
 import numpy as np
 
 from .core.system import System
-from .prop.types import QmcParams
+from .prop.types import QmcParamsBase
 
 
 class BlockSampleWriter:
@@ -28,7 +28,7 @@ class BlockSampleWriter:
         *,
         driver: str,
         sys: System,
-        params: QmcParams,
+        params: QmcParamsBase,
         h0: Any,
         **metadata: Any,
     ) -> None:
@@ -50,9 +50,9 @@ class BlockSampleWriter:
             "n_prop_steps": params.n_prop_steps,
             "n_walkers": params.n_walkers,
             "n_chunks": params.n_chunks,
-            "n_eql_blocks": params.n_eql_blocks,
+            "n_eql_blocks": getattr(params, "n_eql_blocks", 0),
             "n_blocks_requested": params.n_blocks,
-            "error_method": params.error_method,
+            "error_method": getattr(params, "error_method", "trajectory_standard_error"),
             "norb": sys.norb,
             "nelec": sys.nelec,
             "walker_kind": sys.walker_kind,
